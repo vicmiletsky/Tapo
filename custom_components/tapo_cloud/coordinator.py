@@ -20,6 +20,7 @@ from .api import (
     TPLinkDeviceOfflineError,
     TPLinkMFARequiredError,
     TPLinkUnsupportedRequestError,
+    uses_nbu_cloud,
 )
 from .discovery import LocalInfo, async_probe_local, normalize_mac
 from .const import (
@@ -250,7 +251,10 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         IOT get_sysinfo; whichever answers is remembered for the device.
         """
         device_id = device.device_id
-        if is_smart_device_type(device.device_type):
+        if uses_nbu_cloud(device.info):
+            # The IoT cloud only relays SMART requests.
+            protocols = [PROTOCOL_SMART]
+        elif is_smart_device_type(device.device_type):
             protocols = [PROTOCOL_SMART, PROTOCOL_IOT]
             known = self._protocols.get(device_id)
             if known in protocols:

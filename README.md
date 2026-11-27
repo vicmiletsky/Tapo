@@ -88,9 +88,22 @@ The Kasa cloud also lists Tapo devices, but always as offline (status 0), becaus
 
 Neither cloud API is documented, so the Tapo device-list and passthrough requests are tried in a few known shapes, and the one the cloud accepts is remembered. The integration's diagnostics download shows which shapes were accepted, under `cloud`.
 
+### Devices on TP-Link's newer IoT platform
+
+Some devices (for example the P410M on recent firmware) are listed with `"accessPlatform": "IOT"`. Both clouds above list them as offline and answer every command with `-20571 "Device is offline"`. The Tapo app reaches them through TP-Link's IoT cloud instead, and so does this integration:
+
+| | IoT cloud |
+|---|---|
+| Endpoint | the account's `nbu.iot-app-server.app-v2` service from `POST /api/v2/common/getAppServiceUrl`, e.g. `euw1-app-server.iot.i.tplinknbu.com` (falls back to the device's `deviceRegion`) |
+| Auth | `Authorization: ut\|<Tapo token>` and `app-cid` headers, no request signing |
+| Passthrough | `POST /v1/things/<deviceId>/services-sync` with `{"serviceId": "passthrough", ...}` |
+| Device protocol | SMART, the same as the Tapo cloud |
+
+Only devices listed with `accessPlatform` `IOT` use this route; everything else keeps the clouds above. The Tapo token is only ever sent to `https` hosts on `tplinknbu.com` or `tplinkcloud.com`. Diagnostics show whether the IoT server was found, under `cloud`.
+
 The cloud endpoints present certificates from TP-Link's private CA, which is bundled with the integration.
 
-Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project.
+Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project. The IoT-cloud route follows public research and client code in [piekstra/tplink-cloud-cli](https://github.com/piekstra/tplink-cloud-cli), [DafOwen/EnergyIOT](https://github.com/DafOwen/EnergyIOT), [stoyanov-x/homebridge-tapo-stoyanov](https://github.com/stoyanov-x/homebridge-tapo-stoyanov) and [ndroo/cameras](https://github.com/ndroo/cameras).
 
 ## Recommendations alongside this integration
 
@@ -107,6 +120,7 @@ Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-
 - Tapo plugs report voltage, current and total energy only if their firmware answers `get_emeter_data`; otherwise current power and today's/this month's energy. Voltage and current sensors are disabled by default.
 - Tapo power strips (P300, P304) are exposed as one switch; per-outlet control is not supported yet.
 - Hubs, sensors, cameras, and vacuums are presence-only (connectivity sensor, no control).
+- The IoT-cloud route is built from other people's published research, not yet confirmed on every device; if a device on it stays unavailable, the debug log and diagnostics show what the IoT cloud answered.
 - TP-Link could change the cloud API at any time; this is an unofficial client.
 
 ## Credits & license

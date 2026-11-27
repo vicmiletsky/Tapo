@@ -28,8 +28,25 @@ Because none of this is officially documented, every Tapo request shape
 is tried in order of preference, and the one the cloud accepts is
 remembered.
 
+Devices on TP-Link's newer IoT platform (device list "accessPlatform":
+"IOT", e.g. recent P410M firmware) are listed by both clouds above, but
+neither relays to them: they report status 0 and answer every
+passthrough with -20571 "Device is offline". The Tapo app reaches them
+through the "NBU" IoT cloud instead:
+
+  * The account's server comes from POST /api/v2/common/getAppServiceUrl
+    {"serviceIds": ["nbu.iot-app-server.app-v2"]}, e.g.
+    https://euw1-app-server.iot.i.tplinknbu.com
+  * Requests carry "Authorization: ut|<Tapo token>" and
+    "app-cid: app:<appType>:<terminal id>" instead of a signature.
+  * Device requests go to POST /v1/things/<deviceId>/services-sync as
+    {"serviceId": "passthrough", "inputParams": {"requestData": ...}}
+    and come back in outputParams.responseData.
+
 Protocol details derived from the GPL-3.0 project
-https://github.com/piekstra/tplink-cloud-api
+https://github.com/piekstra/tplink-cloud-api, and for the IoT cloud from
+public client code (piekstra/tplink-cloud-cli, DafOwen/EnergyIOT,
+stoyanov-x/homebridge-tapo-stoyanov, ndroo/cameras).
 """
 from __future__ import annotations
 
@@ -43,6 +60,7 @@ import ssl
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlparse
 
 import aiohttp
 
@@ -72,6 +90,16 @@ PATH_MFA_LOGIN = "/api/v2/account/checkMFACodeAndLogin"
 PATH_SEND_MFA_EMAIL = "/api/v2/account/getEmailVC4TerminalMFA"
 PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
 PATH_TAPO_DEVICE_LIST = "/api/v2/common/getDeviceListByPage"
+PATH_APP_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
+
+# TP-Link's newer IoT ("NBU") cloud.
+NBU_SERVICE_ID = "nbu.iot-app-server.app-v2"
+NBU_PATH_SERVICES_SYNC = "/v1/things/{thing}/services-sync"
+NBU_PASSTHROUGH_SERVICE = "passthrough"
+# Device-list accessPlatform of devices only the IoT cloud can reach.
+ACCESS_PLATFORM_IOT = "IOT"
+# Hosts the Tapo token may be sent to as an IoT-cloud server.
+_NBU_TRUSTED_DOMAINS = ("tplinknbu.com", "tplinkcloud.com")
 
 ERR_MFA_REQUIRED = -20677
 ERR_TOKEN_EXPIRED = -20651
@@ -92,6 +120,8 @@ _TOKEN_ERRORS = {ERR_TOKEN_EXPIRED, ERR_TOKEN_INVALID}
 # parameter, i.e. when we used a request shape this server does not serve.
 _UNSUPPORTED_REQUEST_ERRORS = {ERR_METHOD_NOT_FOUND, ERR_PARAMETER_NOT_FOUND}
 _UNSUPPORTED_HTTP_STATUSES = {404, 405}
+# The IoT cloud answers an expired or unknown token with an HTTP status.
+_TOKEN_HTTP_STATUSES = {401, 403}
 
 # Cloud device-list "status" value for a device connected to the cloud.
 _STATUS_ONLINE = 1
@@ -143,6 +173,9 @@ _TAPO_PASSTHROUGH_MODES = (
     PASSTHROUGH_V2_STRING,
     PASSTHROUGH_V1_OBJECT,
 )
+
+# Device route through TP-Link's IoT cloud (next to "kasa" and "tapo").
+ROUTE_NBU = "nbu"
 
 # Device types served by the Tapo cloud rather than the Kasa cloud. The
 # Kasa cloud lists these too, but reports them offline (status 0) because
@@ -196,6 +229,45 @@ def is_tapo_family(device: dict[str, Any]) -> bool:
     """Whether a device-list entry belongs on the Tapo cloud."""
     device_type = (device.get("deviceType") or "").upper()
     return device_type.startswith(TAPO_FAMILY_TYPE_PREFIXES)
+
+
+def uses_nbu_cloud(device: dict[str, Any]) -> bool:
+    """Whether a device-list entry is on TP-Link's newer IoT platform."""
+    platform = device.get("accessPlatform")
+    return isinstance(platform, str) and platform.upper() == ACCESS_PLATFORM_IOT
+
+
+def nbu_url_for_region(region: Any) -> str | None:
+    """IoT-cloud server for a device-list deviceRegion such as "eu-west-1".
+
+    The hosts follow the region: eu-west-1 -> euw1, us-east-1 -> use1,
+    ap-southeast-1 -> aps1. Only a fallback for when the account's
+    server cannot be looked up.
+    """
+    if not isinstance(region, str):
+        return None
+    parts = region.lower().split("-")
+    if (
+        len(parts) != 3
+        or not parts[0].isalpha()
+        or not parts[1].isalpha()
+        or not parts[2].isdigit()
+    ):
+        return None
+    code = f"{parts[0]}{parts[1][0]}{parts[2]}"
+    return f"https://{code}-app-server.iot.i.tplinknbu.com"
+
+
+def is_trusted_nbu_url(url: Any) -> bool:
+    """Whether the Tapo token may be sent to this IoT-cloud server."""
+    if not isinstance(url, str):
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in _NBU_TRUSTED_DOMAINS
+    )
 
 
 def _raise_for_error(envelope: dict[str, Any], action: str) -> None:
@@ -299,6 +371,8 @@ class TPLinkCloud:
         # Request shapes this cloud accepted (Tapo only).
         self.device_list_mode: str | None = None
         self.passthrough_mode: str | None = None
+        # The account's IoT-cloud server (Tapo only), once looked up.
+        self.nbu_url: str | None = None
 
         self._query_params = {
             "appName": self._app_type,
@@ -703,6 +777,148 @@ class TPLinkCloud:
             )
         return response_data
 
+    # ---- TP-Link's IoT ("NBU") cloud -------------------------------------
+
+    async def async_get_nbu_url(self) -> str | None:
+        """The account's IoT-cloud server, as the Tapo app looks it up.
+
+        Returns None when the cloud names no server, or one the token
+        must not be sent to.
+        """
+        if self.nbu_url:
+            return self.nbu_url
+        envelope = await self._post(
+            self.host, PATH_APP_SERVICE_URL, {"serviceIds": [NBU_SERVICE_ID]}
+        )
+        _raise_for_error(envelope, "getAppServiceUrl")
+        result = envelope.get("result") or {}
+        url = (result.get("serviceUrls") or {}).get(NBU_SERVICE_ID)
+        if not url:
+            return None
+        if not is_trusted_nbu_url(url):
+            _LOGGER.warning(
+                "Ignoring the IoT cloud server TP-Link named, it is not on a "
+                "TP-Link domain over https"
+            )
+            return None
+        self.nbu_url = url.rstrip("/")
+        return self.nbu_url
+
+    async def async_nbu_passthrough(
+        self, nbu_url: str, device_id: str, request_data: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Relay a SMART request to a device over the IoT cloud.
+
+        The request travels inside a multipleRequest, as the Tapo app sends
+        it; the device's own answer to it ({"method", "error_code",
+        "result"}) is returned.
+        """
+        if "method" not in request_data:
+            raise TPLinkUnsupportedRequestError(
+                "The IoT cloud only relays SMART-protocol requests"
+            )
+        if not is_trusted_nbu_url(nbu_url):
+            raise TPLinkCloudError("IoT cloud server is not on a TP-Link domain")
+        if not self.token:
+            raise TPLinkTokenExpiredError("Not logged in to the Tapo cloud")
+        body = {
+            "serviceId": NBU_PASSTHROUGH_SERVICE,
+            "inputParams": {
+                "requestData": {
+                    "method": "multipleRequest",
+                    "params": {"requests": [request_data]},
+                }
+            },
+        }
+        path = NBU_PATH_SERVICES_SYNC.format(thing=quote(device_id, safe=""))
+        envelope = await self._nbu_post(nbu_url.rstrip("/") + path, body)
+        return self._nbu_passthrough_result(envelope)
+
+    async def _nbu_post(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST to the IoT cloud and return the parsed JSON answer."""
+        headers = {
+            **self._headers,
+            "Authorization": f"ut|{self.token}",
+            "app-cid": f"app:{self._app_type}:{self._term_id}",
+        }
+        try:
+            async with self._session.post(
+                url,
+                data=json.dumps(body),
+                headers=headers,
+                ssl=self._ssl,
+                timeout=REQUEST_TIMEOUT,
+            ) as response:
+                status = response.status
+                try:
+                    answer = await response.json(content_type=None)
+                except (aiohttp.ContentTypeError, ValueError):
+                    answer = None
+        except (TimeoutError, aiohttp.ClientError) as err:
+            raise TPLinkCloudError(
+                f"Connection error calling the IoT cloud: {err}"
+            ) from err
+
+        if not isinstance(answer, dict):
+            answer = {}
+        if status in _TOKEN_HTTP_STATUSES:
+            raise TPLinkTokenExpiredError(
+                f"IoT cloud refused the token (HTTP {status})"
+            )
+        if status in _UNSUPPORTED_HTTP_STATUSES:
+            raise TPLinkUnsupportedRequestError(
+                f"IoT cloud does not serve this request (HTTP {status})"
+            )
+        error_code = answer.get("error_code")
+        if error_code is None:
+            error_code = _inner_error_code(answer)
+        if isinstance(error_code, int) and error_code != 0:
+            _raise_for_error(
+                {
+                    "error_code": error_code,
+                    "msg": answer.get("msg") or answer.get("message"),
+                },
+                "IoT cloud request",
+            )
+        if status != 200:
+            message = answer.get("msg") or answer.get("message") or "error"
+            raise TPLinkCloudError(f"IoT cloud answered HTTP {status}: {message}")
+        return answer
+
+    @staticmethod
+    def _nbu_passthrough_result(envelope: dict[str, Any]) -> dict[str, Any] | None:
+        output = envelope.get("outputParams")
+        if not isinstance(output, dict):
+            raise TPLinkCloudError(
+                f"IoT cloud answered without outputParams (fields {sorted(envelope)})"
+            )
+        response_data = output.get("responseData")
+        if isinstance(response_data, str):
+            try:
+                response_data = json.loads(response_data)
+            except ValueError as err:
+                raise TPLinkCloudError(
+                    "IoT cloud answered with unreadable responseData"
+                ) from err
+        if not isinstance(response_data, dict):
+            raise TPLinkCloudError("IoT cloud answered without responseData")
+        error_code = response_data.get("error_code", 0)
+        if error_code == ERR_DEVICE_MALFORMED_REQUEST:
+            raise TPLinkUnsupportedRequestError(
+                "Device could not parse the relayed request "
+                f"({ERR_DEVICE_MALFORMED_REQUEST})",
+                error_code=ERR_DEVICE_MALFORMED_REQUEST,
+            )
+        if error_code != 0:
+            # The device refused the whole multipleRequest; smart_result()
+            # turns this into a device error.
+            return response_data
+        responses = (response_data.get("result") or {}).get("responses")
+        if isinstance(responses, list) and responses and isinstance(responses[0], dict):
+            return responses[0]
+        # Answered without the multipleRequest wrapper.
+        return response_data
+
 
 class TPLinkCloudBridge:
     """Manages both clouds for one TP-Link account."""
@@ -724,6 +940,9 @@ class TPLinkCloudBridge:
         self._device_routes: dict[str, str] = {}
         self._tapo_host_checked = False
         self._tapo_list_error: str | None = None
+        # The IoT-cloud server is looked up once per session.
+        self._nbu_lookup_done = False
+        self._nbu_lookup_error: str | None = None
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -833,6 +1052,10 @@ class TPLinkCloudBridge:
 
     def _routes(self, device: dict[str, Any]) -> list[str]:
         """Clouds to try for a device, best first."""
+        if uses_nbu_cloud(device):
+            # Neither V2 cloud relays to these: both answer -20571 "Device
+            # is offline" for every request, whatever its shape.
+            return [ROUTE_NBU]
         primary = device.get("cloud_type") or "kasa"
         routes = [primary]
         if primary != "tapo" and is_tapo_family(device):
@@ -870,18 +1093,29 @@ class TPLinkCloudBridge:
         routes = self._routes(device)
         errors: list[tuple[str, TPLinkCloudError]] = []
         for cloud_type in routes:
-            cloud = self.cloud_for(cloud_type)
-            app_server_url = self._server_url(device, cloud)
             try:
-                response = await self._async_call(
-                    cloud,
-                    lambda cloud=cloud, url=app_server_url: cloud.async_passthrough(
-                        url, device_id, request_data
-                    ),
-                )
+                if cloud_type == ROUTE_NBU:
+                    response = await self._async_call(
+                        self.tapo,
+                        lambda: self._async_nbu_request(device, request_data),
+                    )
+                else:
+                    cloud = self.cloud_for(cloud_type)
+                    app_server_url = self._server_url(device, cloud)
+                    response = await self._async_call(
+                        cloud,
+                        lambda cloud=cloud, url=app_server_url: cloud.async_passthrough(
+                            url, device_id, request_data
+                        ),
+                    )
             except TPLinkCloudError as err:
                 errors.append((cloud_type, err))
                 continue
+            if cloud_type == ROUTE_NBU and device_id not in self._device_routes:
+                _LOGGER.debug(
+                    "Reached a %s through TP-Link's IoT cloud",
+                    device.get("deviceModel") or "device",
+                )
             self._device_routes[device_id] = cloud_type
             return response
 
@@ -903,6 +1137,41 @@ class TPLinkCloudBridge:
             "; ".join(f"{cloud_type} cloud: {err}" for cloud_type, err in errors)
         ) from errors[-1][1]
 
+    async def _async_nbu_request(
+        self, device: dict[str, Any], request_data: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Relay a request through the IoT cloud (logged in to Tapo)."""
+        nbu_url = await self._async_nbu_url(device)
+        return await self.tapo.async_nbu_passthrough(
+            nbu_url, device["deviceId"], request_data
+        )
+
+    async def _async_nbu_url(self, device: dict[str, Any]) -> str:
+        """The IoT-cloud server: the account's, else the device region's."""
+        if self.tapo.nbu_url:
+            return self.tapo.nbu_url
+        if not self._nbu_lookup_done:
+            try:
+                url = await self.tapo.async_get_nbu_url()
+            except TPLinkTokenExpiredError:
+                raise
+            except TPLinkCloudError as err:
+                url = None
+                self._nbu_lookup_error = str(err)
+                _LOGGER.debug("IoT cloud server lookup failed: %s", err)
+            else:
+                if not url:
+                    self._nbu_lookup_error = "the Tapo cloud named no IoT server"
+            self._nbu_lookup_done = True
+            if url:
+                return url
+        fallback = nbu_url_for_region(device.get("deviceRegion"))
+        if not fallback:
+            raise TPLinkUnsupportedRequestError(
+                "No IoT cloud server is known for this device"
+            )
+        return fallback
+
     def diagnostics(self) -> dict[str, Any]:
         """Which request shapes each cloud accepted (no identifiers)."""
         return {
@@ -911,6 +1180,8 @@ class TPLinkCloudBridge:
             "tapo_device_list_mode": self.tapo.device_list_mode,
             "tapo_passthrough_mode": self.tapo.passthrough_mode,
             "tapo_device_list_error": self._tapo_list_error,
+            "iot_cloud_server_known": bool(self.tapo.nbu_url),
+            "iot_cloud_lookup_error": self._nbu_lookup_error,
             "device_routes": sorted(self._device_routes.values()),
         }
 
