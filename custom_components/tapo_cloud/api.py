@@ -203,6 +203,15 @@ _TAPO_PASSTHROUGH_MODES = (
 ROUTE_NBU = "nbu"
 # Device-list key holding the IoT cloud's online status for a device.
 NBU_ONLINE_KEY = "iot_cloud_online"
+# Sources of energy readings over the IoT cloud, in order of preference.
+NBU_ENERGY_USAGE = "usage"
+NBU_ENERGY_PASSTHROUGH = "passthrough"
+NBU_ENERGY_PASSTHROUGH_WRAPPED = "passthrough_wrapped"
+_NBU_ENERGY_MODES = (
+    NBU_ENERGY_USAGE,
+    NBU_ENERGY_PASSTHROUGH,
+    NBU_ENERGY_PASSTHROUGH_WRAPPED,
+)
 
 # Device types served by the Tapo cloud rather than the Kasa cloud. The
 # Kasa cloud lists these too, but reports them offline (status 0) because
@@ -879,26 +888,31 @@ class TPLinkCloud:
         return self.nbu_url
 
     async def async_nbu_passthrough(
-        self, nbu_url: str, device_id: str, request_data: dict[str, Any]
+        self,
+        nbu_url: str,
+        device_id: str,
+        request_data: dict[str, Any],
+        wrapped: bool = True,
     ) -> dict[str, Any] | None:
         """Relay a SMART request to a device over the IoT cloud.
 
-        The request travels inside a multipleRequest, as the Tapo app sends
-        it; the device's own answer to it ({"method", "error_code",
-        "result"}) is returned.
+        By default the request travels inside a multipleRequest, as the
+        Tapo app sends camera requests; wrapped=False sends it as is. The
+        device's own answer to it ({"method", "error_code", "result"}) is
+        returned.
         """
         if "method" not in request_data:
             raise TPLinkUnsupportedRequestError(
                 "The IoT cloud only relays SMART-protocol requests"
             )
+        relayed = (
+            {"method": "multipleRequest", "params": {"requests": [request_data]}}
+            if wrapped
+            else request_data
+        )
         body = {
             "serviceId": NBU_PASSTHROUGH_SERVICE,
-            "inputParams": {
-                "requestData": {
-                    "method": "multipleRequest",
-                    "params": {"requests": [request_data]},
-                }
-            },
+            "inputParams": {"requestData": relayed},
         }
         path = NBU_PATH_SERVICES_SYNC.format(thing=quote(device_id, safe=""))
         envelope = await self._nbu_request("POST", nbu_url, path, body)
@@ -1112,6 +1126,12 @@ class TPLinkCloudBridge:
         # diagnostics: these answers are not documented anywhere.
         self._nbu_fields: dict[str, list[str]] = {}
         self._nbu_status_error: str | None = None
+        # Last failure per IoT-cloud request kind, for diagnostics.
+        self._nbu_errors: dict[str, str] = {}
+        # Per device: the energy source that answered, and the ones the
+        # IoT cloud refused for good.
+        self._nbu_energy_mode: dict[str, str] = {}
+        self._nbu_energy_refused: dict[str, set[str]] = {}
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -1403,9 +1423,7 @@ class TPLinkCloudBridge:
             return {"error_code": 0, "result": info}
 
         if method == "get_energy_usage":
-            usage = await self.tapo.async_nbu_usage(nbu_url, device_id)
-            self._nbu_fields["usage"] = sorted(usage)
-            return {"error_code": 0, "result": usage}
+            return await self._async_nbu_energy(nbu_url, device_id, request_data)
 
         if method == "set_device_info" and isinstance(params, dict) and set(params) == {
             "device_on"
@@ -1422,6 +1440,59 @@ class TPLinkCloudBridge:
         except TPLinkCommandNotAllowedError as err:
             # A device-level "unknown method": callers stop asking for it.
             return {"error_code": SMART_ERR_UNKNOWN_METHOD, "msg": str(err)}
+
+    async def _async_nbu_energy(
+        self, nbu_url: str, device_id: str, request_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """get_energy_usage over the IoT cloud, from whichever source answers.
+
+        The usage endpoint comes first; the passthrough (as is, then in a
+        multipleRequest) is tried when it fails. A source the IoT cloud
+        refuses for the model is not asked again.
+        """
+        refused = self._nbu_energy_refused.setdefault(device_id, set())
+        failures: list[str] = []
+        for mode in _ordered(_NBU_ENERGY_MODES, self._nbu_energy_mode.get(device_id)):
+            if mode in refused:
+                continue
+            try:
+                if mode == NBU_ENERGY_USAGE:
+                    usage = await self.tapo.async_nbu_usage(nbu_url, device_id)
+                    self._nbu_fields["usage"] = sorted(usage)
+                    response: dict[str, Any] | None = {"error_code": 0, "result": usage}
+                else:
+                    response = await self.tapo.async_nbu_passthrough(
+                        nbu_url,
+                        device_id,
+                        request_data,
+                        wrapped=mode == NBU_ENERGY_PASSTHROUGH_WRAPPED,
+                    )
+                    device_error = (response or {}).get("error_code", 0)
+                    if device_error != 0:
+                        raise TPLinkCommandNotAllowedError(
+                            f"device answered error_code {device_error}"
+                        )
+            except TPLinkTokenExpiredError:
+                raise
+            except (TPLinkCommandNotAllowedError, TPLinkUnsupportedRequestError) as err:
+                refused.add(mode)
+                failures.append(f"{mode}: {err}")
+                continue
+            except TPLinkCloudError as err:
+                failures.append(f"{mode}: {err}")
+                continue
+            if self._nbu_energy_mode.get(device_id) != mode:
+                _LOGGER.debug("IoT cloud energy reading answered through %s", mode)
+                self._nbu_energy_mode[device_id] = mode
+            self._nbu_errors.pop("energy", None)
+            return response
+        message = "; ".join(failures) or "every source was refused earlier"
+        self._nbu_errors["energy"] = message
+        _LOGGER.debug("IoT cloud energy reading failed: %s", message)
+        if all(mode in refused for mode in _NBU_ENERGY_MODES):
+            # Nothing left to ask: a device-level "unknown method".
+            return {"error_code": SMART_ERR_UNKNOWN_METHOD, "msg": message}
+        raise TPLinkCloudError(f"IoT cloud energy reading failed: {message}")
 
     async def _async_nbu_url(self, device: dict[str, Any]) -> str:
         """The IoT-cloud server: the account's, else the device region's."""
@@ -1461,6 +1532,8 @@ class TPLinkCloudBridge:
             "iot_cloud_lookup_error": self._nbu_lookup_error,
             "iot_cloud_status_error": self._nbu_status_error,
             "iot_cloud_fields": dict(self._nbu_fields),
+            "iot_cloud_errors": dict(self._nbu_errors),
+            "iot_cloud_energy_sources": sorted(set(self._nbu_energy_mode.values())),
             "device_routes": sorted(self._device_routes.values()),
         }
 

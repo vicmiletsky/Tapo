@@ -601,3 +601,79 @@ async def test_p410m_offline_in_the_iot_cloud_is_not_shown_with_stale_state() ->
     assert not devices["plug-1"].online
     assert devices["plug-1"].sysinfo is None
     bridge.tapo.async_nbu_shadow.assert_not_called()
+
+
+# ---- energy sources -----------------------------------------------------------
+
+
+async def test_unwrapped_passthrough_sends_the_request_as_is() -> None:
+    session = _answers(
+        200, {"outputParams": {"responseData": {"error_code": 0, "result": {"a": 1}}}}
+    )
+    request = {"method": "get_energy_usage"}
+    response = await _tapo(session).async_nbu_passthrough(
+        NBU_URL, "plug-1", request, wrapped=False
+    )
+    assert smart_result(response) == {"a": 1}
+    assert json.loads(session.calls[0]["data"])["inputParams"] == {"requestData": request}
+
+
+async def test_energy_falls_back_to_the_passthrough_and_remembers_it() -> None:
+    bridge = _bridge()
+    usage = {"current_power": 2_100_000, "today_energy": 12_400}
+    bridge.tapo.async_nbu_usage = AsyncMock(
+        side_effect=TPLinkDeviceOfflineError("did not answer (HTTP 408)")
+    )
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        return_value={"method": "get_energy_usage", "error_code": 0, "result": usage}
+    )
+    request = {"method": "get_energy_usage"}
+
+    assert smart_result(await bridge.async_device_request(P410M, request)) == usage
+    assert bridge.tapo.async_nbu_passthrough.await_args.kwargs == {"wrapped": False}
+
+    bridge.tapo.async_nbu_usage.reset_mock()
+    await bridge.async_device_request(P410M, request)
+    bridge.tapo.async_nbu_usage.assert_not_called()
+    assert bridge.diagnostics()["iot_cloud_energy_sources"] == ["passthrough"]
+
+
+async def test_refused_energy_sources_are_not_asked_again() -> None:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_usage = AsyncMock(
+        side_effect=TPLinkUnsupportedRequestError("HTTP 404")
+    )
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        side_effect=TPLinkCommandNotAllowedError("schema")
+    )
+    request = {"method": "get_energy_usage"}
+
+    response = await bridge.async_device_request(P410M, request)
+    assert response["error_code"] == SMART_ERR_UNKNOWN_METHOD
+    assert bridge.tapo.async_nbu_passthrough.await_count == 2
+
+    await bridge.async_device_request(P410M, request)
+    bridge.tapo.async_nbu_usage.assert_awaited_once()
+    assert bridge.tapo.async_nbu_passthrough.await_count == 2
+
+
+async def test_energy_timeout_is_a_retry_later_with_the_reason() -> None:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_usage = AsyncMock(
+        side_effect=TPLinkDeviceOfflineError("did not answer (HTTP 408)")
+    )
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        side_effect=TPLinkCommandNotAllowedError("schema")
+    )
+    with pytest.raises(TPLinkCloudError, match="HTTP 408"):
+        await bridge.async_device_request(P410M, {"method": "get_energy_usage"})
+    assert "usage: did not answer (HTTP 408)" in bridge.diagnostics()["iot_cloud_errors"][
+        "energy"
+    ]
+
+    # The usage endpoint is asked again next time; the refused ones are not.
+    bridge.tapo.async_nbu_usage.side_effect = None
+    bridge.tapo.async_nbu_usage.return_value = {"today_energy": 1}
+    response = await bridge.async_device_request(P410M, {"method": "get_energy_usage"})
+    assert smart_result(response) == {"today_energy": 1}
+    assert "energy" not in bridge.diagnostics()["iot_cloud_errors"]

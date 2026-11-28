@@ -327,10 +327,12 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         if device.protocol == PROTOCOL_SMART:
             try:
                 realtime = await self._async_fetch_smart_energy(device) or None
-            except SmartDeviceError:
+            except SmartDeviceError as err:
+                _LOGGER.debug("%s has no energy readings: %s", device.alias, err)
                 realtime = None
-            except TPLinkCloudError:
+            except TPLinkCloudError as err:
                 # A cloud hiccup says nothing about the plug's metering.
+                _LOGGER.debug("Energy request failed for %s: %s", device.alias, err)
                 realtime = None
                 transient_failure = True
         else:
