@@ -2,7 +2,8 @@
 
 Devices on the newer IoT platform (accessPlatform "IOT", e.g. the P410M)
 answer -20571 "Device is offline" on both V2 clouds; the Tapo app reaches
-them through the IoT cloud's services-sync passthrough.
+them through the IoT cloud's thing API: the device shadow for state and
+switching, and the usage endpoint for energy.
 
 Every cloud call is mocked; nothing here signs in or talks to a device.
 """
@@ -15,12 +16,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_components.tapo_cloud.api import (
+    NBU_ONLINE_KEY,
     NBU_SERVICE_ID,
     PATH_APP_SERVICE_URL,
     ROUTE_NBU,
+    SMART_ERR_UNKNOWN_METHOD,
     TPLinkCloud,
     TPLinkCloudBridge,
     TPLinkCloudError,
+    TPLinkCommandNotAllowedError,
     TPLinkDeviceOfflineError,
     TPLinkTokenExpiredError,
     TPLinkUnsupportedRequestError,
@@ -28,6 +32,7 @@ from custom_components.tapo_cloud.api import (
     nbu_url_for_region,
     uses_nbu_cloud,
 )
+from custom_components.tapo_cloud.coordinator import TapoCloudCoordinator
 from custom_components.tapo_cloud.smart import smart_result
 
 TAPO_HOST = "https://tapo-v2.example"
@@ -42,35 +47,34 @@ P410M = {
     "cloud_type": "tapo",
     "appServerUrlV2": TAPO_HOST,
 }
-
-
-def _multiple_response(*responses: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "outputParams": {
-            "responseData": {
-                "error_code": 0,
-                "result": {"responses": list(responses)},
-            }
-        }
-    }
+SHADOW = {
+    "thingName": "plug-1",
+    "version": 12,
+    "state": {"desired": {"on": False}, "reported": {"on": True, "power_mw": 2300}},
+}
+SCHEMA_REJECTED = {"code": 400, "message": "[abc.123] MODEL_SCHEMA_CHECK_FAILED"}
 
 
 class FakeSession:
-    """aiohttp session stand-in recording POSTs to the IoT cloud."""
+    """aiohttp session stand-in answering IoT-cloud requests from a handler."""
 
-    def __init__(self, status: int = 200, answer: Any = None) -> None:
-        self.status = status
-        self.answer = answer
+    def __init__(self, handler=None) -> None:
+        self.handler = handler or (lambda method, url, kwargs: (200, {}))
         self.calls: list[dict[str, Any]] = []
 
-    def post(self, url, **kwargs):
-        self.calls.append({"url": url, **kwargs})
-        response = MagicMock(status=self.status)
-        response.json = AsyncMock(return_value=self.answer)
+    def request(self, method, url, **kwargs):
+        self.calls.append({"method": method, "url": url, **kwargs})
+        status, answer = self.handler(method, url, kwargs)
+        response = MagicMock(status=status)
+        response.json = AsyncMock(return_value=answer)
         context = MagicMock()
         context.__aenter__ = AsyncMock(return_value=response)
         context.__aexit__ = AsyncMock(return_value=False)
         return context
+
+
+def _answers(status: int = 200, answer: Any = None) -> FakeSession:
+    return FakeSession(lambda *_: (status, answer))
 
 
 def _tapo(session: Any = None) -> TPLinkCloud:
@@ -85,6 +89,7 @@ def _bridge() -> TPLinkCloudBridge:
     bridge.kasa.token = "kasa-token"
     bridge.tapo.token = "tapo-token"
     bridge.tapo.host = TAPO_HOST
+    bridge.tapo.nbu_url = NBU_URL
     return bridge
 
 
@@ -156,38 +161,176 @@ async def test_server_outside_tplink_domains_is_ignored() -> None:
     assert tapo.nbu_url is None
 
 
+# ---- requests -----------------------------------------------------------------
+
+
+async def test_requests_carry_the_tapo_app_headers() -> None:
+    session = _answers(200, {"shadows": [SHADOW]})
+    await _tapo(session).async_nbu_shadow(NBU_URL, "plug-1")
+    (call,) = session.calls
+    assert call["headers"]["Authorization"] == "ut|tapo-token"
+    assert call["headers"]["app-cid"] == "app:TP-Link_Tapo_Android:term-id"
+    assert "X-Authorization" not in call["headers"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_refused_token_triggers_a_new_login(status: int) -> None:
+    tapo = _tapo(_answers(status, {"message": "Unauthorized"}))
+    with pytest.raises(TPLinkTokenExpiredError):
+        await tapo.async_nbu_shadow(NBU_URL, "plug-1")
+
+
+async def test_schema_rejection_is_recognised() -> None:
+    tapo = _tapo(_answers(400, SCHEMA_REJECTED))
+    with pytest.raises(TPLinkCommandNotAllowedError):
+        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_device_info"})
+
+
+@pytest.mark.parametrize("status", [408, 504])
+async def test_device_timeout_is_offline(status: int) -> None:
+    tapo = _tapo(_answers(status, None))
+    with pytest.raises(TPLinkDeviceOfflineError):
+        await tapo.async_nbu_usage(NBU_URL, "plug-1")
+
+
+async def test_offline_error_code_is_offline() -> None:
+    tapo = _tapo(_answers(200, {"error_code": -20571, "msg": "Device is offline"}))
+    with pytest.raises(TPLinkDeviceOfflineError):
+        await tapo.async_nbu_shadow(NBU_URL, "plug-1")
+
+
+async def test_other_http_errors_are_cloud_errors() -> None:
+    tapo = _tapo(_answers(500, None))
+    with pytest.raises(TPLinkCloudError, match="HTTP 500"):
+        await tapo.async_nbu_shadow(NBU_URL, "plug-1")
+
+
+async def test_token_is_never_sent_outside_tplink_domains() -> None:
+    session = FakeSession()
+    with pytest.raises(TPLinkCloudError):
+        await _tapo(session).async_nbu_shadow("https://example.org", "plug-1")
+    assert session.calls == []
+
+
+# ---- thing API --------------------------------------------------------------
+
+
+async def test_things_are_listed() -> None:
+    session = _answers(200, {"data": [{"thingName": "plug-1", "status": 1}]})
+    things = await _tapo(session).async_nbu_things(NBU_URL)
+    assert things == [{"thingName": "plug-1", "status": 1}]
+    (call,) = session.calls
+    assert (call["method"], call["url"]) == ("GET", f"{NBU_URL}/v1/things")
+    assert call["params"] == {"page": "0"}
+
+
+async def test_thing_list_may_be_a_bare_list() -> None:
+    session = _answers(200, [{"thingName": "plug-1"}])
+    assert await _tapo(session).async_nbu_things(NBU_URL) == [{"thingName": "plug-1"}]
+
+
+async def test_shadow_is_read() -> None:
+    session = _answers(200, {"shadows": [SHADOW], "failThingList": []})
+    assert await _tapo(session).async_nbu_shadow(NBU_URL, "plug-1") == SHADOW
+    (call,) = session.calls
+    assert (call["method"], call["url"]) == ("GET", f"{NBU_URL}/v1/things/shadows")
+    assert call["params"] == {"thingNames": "plug-1"}
+
+
+async def test_missing_shadow_is_an_error() -> None:
+    tapo = _tapo(_answers(200, {"shadows": [], "failThingList": ["plug-1"]}))
+    with pytest.raises(TPLinkCloudError, match="no shadow"):
+        await tapo.async_nbu_shadow(NBU_URL, "plug-1")
+
+
+async def test_switching_writes_the_desired_state_with_the_next_version() -> None:
+    def handler(method, url, kwargs):
+        if method == "GET":
+            return 200, {"shadows": [{**SHADOW, "thingName": "plug/1"}]}
+        return 200, {}
+
+    session = FakeSession(handler)
+    await _tapo(session).async_nbu_set_shadow(NBU_URL, "plug/1", {"on": False})
+    write = session.calls[-1]
+    assert (write["method"], write["url"]) == (
+        "PATCH",
+        f"{NBU_URL}/v1/things/plug%2F1/shadows",
+    )
+    assert json.loads(write["data"]) == {"state": {"desired": {"on": False}}, "version": 13}
+
+
+async def test_stale_version_is_retried_with_the_current_one() -> None:
+    writes: list[int] = []
+
+    def handler(method, url, kwargs):
+        if method == "GET":
+            return 200, {"shadows": [SHADOW]}
+        version = json.loads(kwargs["data"])["version"]
+        writes.append(version)
+        if version == 13:
+            return 200, {"code": 11000, "data": {"curVersion": 20}}
+        return 200, {"code": 0}
+
+    await _tapo(FakeSession(handler)).async_nbu_set_shadow(NBU_URL, "plug-1", {"on": True})
+    assert writes == [13, 21]
+
+
+async def test_refused_write_is_an_error() -> None:
+    def handler(method, url, kwargs):
+        if method == "GET":
+            return 200, {"shadows": [SHADOW]}
+        return 200, {"code": 1, "message": "nope"}
+
+    with pytest.raises(TPLinkCloudError, match="nope"):
+        await _tapo(FakeSession(handler)).async_nbu_set_shadow(
+            NBU_URL, "plug-1", {"on": True}
+        )
+
+
+async def test_usage_is_read_from_energy_usage() -> None:
+    usage = {"current_power": 2_100_000, "today_energy": 12_400}
+    session = _answers(200, {"energy_usage": usage})
+    assert await _tapo(session).async_nbu_usage(NBU_URL, "plug-1") == usage
+    assert session.calls[0]["url"] == f"{NBU_URL}/v1/things/plug-1/usage"
+
+
+async def test_flat_usage_is_returned_as_is() -> None:
+    usage = {"current_power": 1250, "today_energy": 10}
+    assert await _tapo(_answers(200, usage)).async_nbu_usage(NBU_URL, "plug-1") == usage
+
+
 # ---- services-sync passthrough ----------------------------------------------
 
 
 async def test_passthrough_request_matches_the_tapo_app() -> None:
-    session = FakeSession(
-        answer=_multiple_response(
-            {"method": "get_device_info", "error_code": 0, "result": {"device_on": True}}
-        )
+    session = _answers(
+        200,
+        {
+            "outputParams": {
+                "responseData": {
+                    "error_code": 0,
+                    "result": {
+                        "responses": [
+                            {"method": "get_led_info", "error_code": 0, "result": {"x": 1}}
+                        ]
+                    },
+                }
+            }
+        },
     )
-    tapo = _tapo(session)
-    request = {"method": "get_device_info"}
+    request = {"method": "get_led_info"}
+    response = await _tapo(session).async_nbu_passthrough(NBU_URL, "plug-1", request)
 
-    response = await tapo.async_nbu_passthrough(NBU_URL, "plug/1", request)
-
-    assert response == {
-        "method": "get_device_info",
-        "error_code": 0,
-        "result": {"device_on": True},
-    }
-    assert smart_result(response) == {"device_on": True}
+    assert smart_result(response) == {"x": 1}
     (call,) = session.calls
-    assert call["url"] == f"{NBU_URL}/v1/things/plug%2F1/services-sync"
-    assert call["headers"]["Authorization"] == "ut|tapo-token"
-    assert call["headers"]["app-cid"] == "app:TP-Link_Tapo_Android:term-id"
-    assert "X-Authorization" not in call["headers"]
+    assert (call["method"], call["url"]) == (
+        "POST",
+        f"{NBU_URL}/v1/things/plug-1/services-sync",
+    )
     assert json.loads(call["data"]) == {
         "serviceId": "passthrough",
         "inputParams": {
-            "requestData": {
-                "method": "multipleRequest",
-                "params": {"requests": [request]},
-            }
+            "requestData": {"method": "multipleRequest", "params": {"requests": [request]}}
         },
     }
 
@@ -198,165 +341,202 @@ async def test_passthrough_reads_string_response_data() -> None:
             "responseData": json.dumps({"error_code": 0, "result": {"device_on": False}})
         }
     }
-    tapo = _tapo(FakeSession(answer=answer))
-    response = await tapo.async_nbu_passthrough(
+    response = await _tapo(_answers(200, answer)).async_nbu_passthrough(
         NBU_URL, "plug-1", {"method": "get_device_info"}
     )
     assert smart_result(response) == {"device_on": False}
 
 
-async def test_device_error_is_left_for_the_smart_layer() -> None:
-    tapo = _tapo(
-        FakeSession(
-            answer=_multiple_response({"method": "get_emeter_data", "error_code": -1})
-        )
-    )
-    response = await tapo.async_nbu_passthrough(
-        NBU_URL, "plug-1", {"method": "get_emeter_data"}
-    )
-    assert response["error_code"] == -1
-
-
-async def test_offline_device_is_reported_as_offline() -> None:
-    tapo = _tapo(FakeSession(answer={"error_code": -20571, "msg": "Device is offline"}))
-    with pytest.raises(TPLinkDeviceOfflineError):
-        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_device_info"})
-
-
-@pytest.mark.parametrize("status", [401, 403])
-async def test_refused_token_triggers_a_new_login(status: int) -> None:
-    tapo = _tapo(FakeSession(status=status, answer={"message": "Unauthorized"}))
-    with pytest.raises(TPLinkTokenExpiredError):
-        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_device_info"})
-
-
-async def test_other_http_errors_are_cloud_errors() -> None:
-    tapo = _tapo(FakeSession(status=500, answer=None))
-    with pytest.raises(TPLinkCloudError, match="HTTP 500"):
-        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_device_info"})
-
-
-async def test_answer_without_output_params_is_an_error() -> None:
-    tapo = _tapo(FakeSession(answer={"error_code": 0}))
+async def test_passthrough_without_output_params_is_an_error() -> None:
+    tapo = _tapo(_answers(200, {"error_code": 0}))
     with pytest.raises(TPLinkCloudError, match="outputParams"):
-        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_device_info"})
+        await tapo.async_nbu_passthrough(NBU_URL, "plug-1", {"method": "get_led_info"})
 
 
 async def test_legacy_iot_requests_are_not_sent() -> None:
     session = FakeSession()
-    tapo = _tapo(session)
     with pytest.raises(TPLinkUnsupportedRequestError):
-        await tapo.async_nbu_passthrough(
+        await _tapo(session).async_nbu_passthrough(
             NBU_URL, "plug-1", {"system": {"get_sysinfo": None}}
         )
     assert session.calls == []
 
 
-async def test_token_is_never_sent_outside_tplink_domains() -> None:
-    session = FakeSession()
-    tapo = _tapo(session)
-    with pytest.raises(TPLinkCloudError):
-        await tapo.async_nbu_passthrough(
-            "https://example.org", "plug-1", {"method": "get_device_info"}
-        )
-    assert session.calls == []
+# ---- bridge -------------------------------------------------------------------
 
 
-# ---- bridge routing ---------------------------------------------------------
-
-
-async def test_iot_platform_device_goes_only_through_the_iot_cloud() -> None:
+async def test_state_comes_from_the_reported_shadow() -> None:
     bridge = _bridge()
     bridge.tapo.async_passthrough = AsyncMock()
     bridge.kasa.async_passthrough = AsyncMock()
-    bridge.tapo.async_get_nbu_url = AsyncMock(return_value=NBU_URL)
-    bridge.tapo.async_nbu_passthrough = AsyncMock(
-        return_value={"method": "get_device_info", "error_code": 0, "result": {}}
-    )
-    request = {"method": "get_device_info"}
+    bridge.tapo.async_nbu_shadow = AsyncMock(return_value=SHADOW)
 
-    assert (await bridge.async_device_request(P410M, request))["error_code"] == 0
-    bridge.tapo.async_nbu_passthrough.assert_awaited_once_with(
-        NBU_URL, "plug-1", request
-    )
+    response = await bridge.async_device_request(P410M, {"method": "get_device_info"})
+
+    assert smart_result(response) == {"on": True, "power_mw": 2300, "device_on": True}
+    bridge.tapo.async_nbu_shadow.assert_awaited_once_with(NBU_URL, "plug-1")
     bridge.tapo.async_passthrough.assert_not_called()
     bridge.kasa.async_passthrough.assert_not_called()
-    assert bridge.diagnostics()["device_routes"] == [ROUTE_NBU]
+    diagnostics = bridge.diagnostics()
+    assert diagnostics["device_routes"] == [ROUTE_NBU]
+    assert diagnostics["iot_cloud_fields"]["shadow_reported"] == ["on", "power_mw"]
+
+
+async def test_device_listed_offline_by_the_iot_cloud_is_not_read() -> None:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_shadow = AsyncMock(return_value=SHADOW)
+    with pytest.raises(TPLinkDeviceOfflineError):
+        await bridge.async_device_request(
+            {**P410M, NBU_ONLINE_KEY: False}, {"method": "get_device_info"}
+        )
+    bridge.tapo.async_nbu_shadow.assert_not_called()
+
+
+async def test_energy_comes_from_usage() -> None:
+    bridge = _bridge()
+    usage = {"current_power": 2_100_000, "today_energy": 12_400}
+    bridge.tapo.async_nbu_usage = AsyncMock(return_value=usage)
+    response = await bridge.async_device_request(P410M, {"method": "get_energy_usage"})
+    assert smart_result(response) == usage
+
+
+async def test_switching_goes_through_the_shadow() -> None:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_set_shadow = AsyncMock()
+    request = {"method": "set_device_info", "params": {"device_on": False}}
+    assert await bridge.async_device_request(P410M, request) == {
+        "error_code": 0,
+        "result": {},
+    }
+    bridge.tapo.async_nbu_set_shadow.assert_awaited_once_with(
+        NBU_URL, "plug-1", {"on": False}
+    )
+
+
+async def test_other_methods_refused_by_the_model_become_device_errors() -> None:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        side_effect=TPLinkCommandNotAllowedError("schema")
+    )
+    response = await bridge.async_device_request(P410M, {"method": "get_emeter_data"})
+    assert response["error_code"] == SMART_ERR_UNKNOWN_METHOD
 
 
 async def test_other_devices_keep_their_routes() -> None:
     bridge = _bridge()
     bridge.tapo.async_passthrough = AsyncMock(return_value={"error_code": 0})
-    bridge.tapo.async_nbu_passthrough = AsyncMock()
+    bridge.tapo.async_nbu_shadow = AsyncMock()
     device = {**P410M, "accessPlatform": "BASIC", "status": 1}
 
     await bridge.async_device_request(device, {"method": "get_device_info"})
     bridge.tapo.async_passthrough.assert_awaited_once()
-    bridge.tapo.async_nbu_passthrough.assert_not_called()
+    bridge.tapo.async_nbu_shadow.assert_not_called()
 
 
 async def test_failed_lookup_falls_back_to_the_device_region_once() -> None:
     bridge = _bridge()
+    bridge.tapo.nbu_url = None
     bridge.tapo.async_get_nbu_url = AsyncMock(
         side_effect=TPLinkUnsupportedRequestError("rejected (-20104)")
     )
-    bridge.tapo.async_nbu_passthrough = AsyncMock(return_value={"error_code": 0})
+    bridge.tapo.async_nbu_shadow = AsyncMock(return_value=SHADOW)
 
     await bridge.async_device_request(P410M, {"method": "get_device_info"})
     await bridge.async_device_request(P410M, {"method": "get_device_info"})
 
     bridge.tapo.async_get_nbu_url.assert_awaited_once()
-    assert bridge.tapo.async_nbu_passthrough.await_args.args[0] == NBU_URL
+    assert bridge.tapo.async_nbu_shadow.await_args.args[0] == NBU_URL
     assert bridge.diagnostics()["iot_cloud_lookup_error"] == "rejected (-20104)"
 
 
 async def test_device_without_known_server_is_unsupported() -> None:
     bridge = _bridge()
+    bridge.tapo.nbu_url = None
     bridge.tapo.async_get_nbu_url = AsyncMock(return_value=None)
-    bridge.tapo.async_nbu_passthrough = AsyncMock()
+    bridge.tapo.async_nbu_shadow = AsyncMock()
     device = {**P410M, "deviceRegion": None}
 
     with pytest.raises(TPLinkUnsupportedRequestError):
         await bridge.async_device_request(device, {"method": "get_device_info"})
-    bridge.tapo.async_nbu_passthrough.assert_not_called()
+    bridge.tapo.async_nbu_shadow.assert_not_called()
 
 
 async def test_expired_token_is_refreshed_once_and_retried() -> None:
     bridge = _bridge()
-    bridge.tapo.nbu_url = NBU_URL
     bridge.tapo.refresh_token = "refresh"
 
     async def refresh() -> None:
         bridge.tapo.token = "new-token"
 
     bridge.tapo.async_refresh_login = AsyncMock(side_effect=refresh)
-    bridge.tapo.async_nbu_passthrough = AsyncMock(
-        side_effect=[TPLinkTokenExpiredError("HTTP 401"), {"error_code": 0}]
+    bridge.tapo.async_nbu_shadow = AsyncMock(
+        side_effect=[TPLinkTokenExpiredError("HTTP 401"), SHADOW]
     )
 
-    assert await bridge.async_device_request(P410M, {"method": "get_device_info"}) == {
-        "error_code": 0
-    }
+    response = await bridge.async_device_request(P410M, {"method": "get_device_info"})
+    assert smart_result(response)["device_on"] is True
     bridge.tapo.async_refresh_login.assert_awaited_once()
-    assert bridge.tapo.async_nbu_passthrough.await_count == 2
 
 
-async def test_offline_iot_device_is_reported_offline() -> None:
+# ---- online status from the IoT cloud ------------------------------------------
+
+
+def _listing_bridge(things: Any) -> TPLinkCloudBridge:
     bridge = _bridge()
-    bridge.tapo.nbu_url = NBU_URL
-    bridge.tapo.async_nbu_passthrough = AsyncMock(
-        side_effect=TPLinkDeviceOfflineError("offline (-20571)")
+    bridge.kasa.async_get_device_list = AsyncMock(return_value=[])
+    bridge.tapo.async_get_device_list = AsyncMock(return_value=[dict(P410M)])
+    if isinstance(things, Exception):
+        bridge.tapo.async_nbu_things = AsyncMock(side_effect=things)
+    else:
+        bridge.tapo.async_nbu_things = AsyncMock(return_value=things)
+    return bridge
+
+
+@pytest.mark.parametrize(
+    ("thing", "online", "status"),
+    [
+        ({"thingName": "plug-1", "status": 1}, True, 1),
+        ({"thingName": "plug-1", "status": 0}, False, 0),
+        ({"thingName": "plug-1", "isOnline": True}, True, 1),
+    ],
+)
+async def test_iot_cloud_status_replaces_the_v2_status(
+    thing: dict, online: bool, status: int
+) -> None:
+    bridge = _listing_bridge([thing, {"thingName": "other", "status": 1}])
+    (device,) = await bridge.async_get_devices()
+    assert device[NBU_ONLINE_KEY] is online
+    assert device["status"] == status
+    assert bridge.diagnostics()["iot_cloud_fields"]["thing"] == sorted(thing)
+
+
+async def test_thing_without_status_keeps_the_v2_status() -> None:
+    bridge = _listing_bridge([{"thingName": "plug-1"}])
+    (device,) = await bridge.async_get_devices()
+    assert NBU_ONLINE_KEY not in device
+    assert device["status"] == 0
+
+
+async def test_failed_thing_list_keeps_the_device_list_working() -> None:
+    bridge = _listing_bridge(TPLinkCloudError("HTTP 500"))
+    (device,) = await bridge.async_get_devices()
+    assert NBU_ONLINE_KEY not in device
+    assert bridge.diagnostics()["iot_cloud_status_error"] == "HTTP 500"
+
+
+async def test_thing_list_is_not_fetched_without_iot_devices() -> None:
+    bridge = _listing_bridge([])
+    bridge.tapo.async_get_device_list = AsyncMock(
+        return_value=[{**P410M, "accessPlatform": "BASIC"}]
     )
-    with pytest.raises(TPLinkDeviceOfflineError):
-        await bridge.async_device_request(P410M, {"method": "get_device_info"})
+    await bridge.async_get_devices()
+    bridge.tapo.async_nbu_things.assert_not_called()
 
 
 # ---- end to end through the coordinator --------------------------------------
 
 
-def _coordinator(bridge: TPLinkCloudBridge):
-    from custom_components.tapo_cloud.coordinator import TapoCloudCoordinator
-
+def _coordinator(bridge: TPLinkCloudBridge) -> TapoCloudCoordinator:
     coordinator = TapoCloudCoordinator.__new__(TapoCloudCoordinator)
     coordinator.entry = MagicMock()
     coordinator.entry.options = {"local_probe": False}
@@ -371,30 +551,23 @@ def _coordinator(bridge: TPLinkCloudBridge):
     return coordinator
 
 
-async def test_p410m_listed_offline_is_read_and_switched_through_the_iot_cloud() -> None:
-    bridge = _bridge()
-    bridge.kasa.async_get_device_list = AsyncMock(return_value=[])
-    bridge.tapo.async_get_device_list = AsyncMock(return_value=[dict(P410M)])
+async def test_p410m_is_read_and_switched_through_the_iot_cloud() -> None:
+    bridge = _listing_bridge([{"thingName": "plug-1", "status": 1}])
     bridge.tapo.async_passthrough = AsyncMock(
         side_effect=TPLinkDeviceOfflineError("offline (-20571)")
     )
-    bridge.tapo.async_get_nbu_url = AsyncMock(return_value=NBU_URL)
-    answers = {
-        "get_device_info": {"device_on": True},
-        "get_energy_usage": {
+    bridge.tapo.async_nbu_shadow = AsyncMock(return_value=SHADOW)
+    bridge.tapo.async_nbu_usage = AsyncMock(
+        return_value={
             "current_power": 2_100_000,
             "today_energy": 12_400,
             "month_energy": 13_612,
-        },
-        "get_emeter_data": {"voltage_mv": 230_000, "current_ma": 9_100},
-        "set_device_info": {},
-    }
-
-    async def device(nbu_url, device_id, request):
-        method = request["method"]
-        return {"method": method, "error_code": 0, "result": answers[method]}
-
-    bridge.tapo.async_nbu_passthrough = AsyncMock(side_effect=device)
+        }
+    )
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        side_effect=TPLinkCommandNotAllowedError("schema")
+    )
+    bridge.tapo.async_nbu_set_shadow = AsyncMock()
     coordinator = _coordinator(bridge)
 
     devices = await coordinator._async_update_data()
@@ -402,37 +575,29 @@ async def test_p410m_listed_offline_is_read_and_switched_through_the_iot_cloud()
     plug = devices["plug-1"]
     assert plug.online and plug.reachable
     assert plug.sysinfo["relay_state"] == 1
-    assert plug.emeter == {
-        "power": 2100.0,
-        "voltage": 230.0,
-        "current": 9.1,
-        "today": 12.4,
-        "month": 13.612,
-    }
+    assert plug.emeter == {"power": 2100.0, "today": 12.4, "month": 13.612}
     bridge.tapo.async_passthrough.assert_not_called()
+
+    # get_emeter_data is not allowed for the model: asked once, then not again.
+    await coordinator._async_update_data()
+    assert bridge.tapo.async_nbu_passthrough.await_count == 1
 
     coordinator.data = devices
     await coordinator.async_send_command(
         "plug-1", {"system": {"set_relay_state": {"state": 0}}}
     )
-    assert bridge.tapo.async_nbu_passthrough.await_args.args[2] == {
-        "method": "set_device_info",
-        "params": {"device_on": False},
-    }
-
-
-async def test_iot_platform_device_is_not_asked_for_legacy_sysinfo() -> None:
-    bridge = _bridge()
-    bridge.kasa.async_get_device_list = AsyncMock(return_value=[])
-    bridge.tapo.async_get_device_list = AsyncMock(return_value=[dict(P410M)])
-    bridge.tapo.nbu_url = NBU_URL
-    bridge.tapo.async_nbu_passthrough = AsyncMock(
-        return_value={"method": "get_device_info", "error_code": -1}
+    bridge.tapo.async_nbu_set_shadow.assert_awaited_once_with(
+        NBU_URL, "plug-1", {"on": False}
     )
+
+
+async def test_p410m_offline_in_the_iot_cloud_is_not_shown_with_stale_state() -> None:
+    bridge = _listing_bridge([{"thingName": "plug-1", "status": 0}])
+    bridge.tapo.async_nbu_shadow = AsyncMock(return_value=SHADOW)
     coordinator = _coordinator(bridge)
 
     devices = await coordinator._async_update_data()
 
-    assert not devices["plug-1"].reachable
-    (call,) = bridge.tapo.async_nbu_passthrough.await_args_list
-    assert call.args[2] == {"method": "get_device_info"}
+    assert not devices["plug-1"].online
+    assert devices["plug-1"].sysinfo is None
+    bridge.tapo.async_nbu_shadow.assert_not_called()

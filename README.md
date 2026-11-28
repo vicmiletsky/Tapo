@@ -98,14 +98,19 @@ Some devices (for example the P410M on recent firmware) are listed with `"access
 |---|---|
 | Endpoint | the account's `nbu.iot-app-server.app-v2` service from `POST /api/v2/common/getAppServiceUrl`, e.g. `euw1-app-server.iot.i.tplinknbu.com` (falls back to the device's `deviceRegion`) |
 | Auth | `Authorization: ut\|<Tapo token>` and `app-cid` headers, no request signing |
-| Passthrough | `POST /v1/things/<deviceId>/services-sync` with `{"serviceId": "passthrough", ...}` |
-| Device protocol | SMART, the same as the Tapo cloud |
+| Online status | `GET /v1/things?page=0` |
+| State | `GET /v1/things/shadows?thingNames=<deviceId>`, the `reported` half of the device shadow |
+| Switching | `PATCH /v1/things/<deviceId>/shadows` with `{"state": {"desired": {"on": …}}, "version": n + 1}` |
+| Energy | `GET /v1/things/<deviceId>/usage` |
+| Anything else | `POST /v1/things/<deviceId>/services-sync` with `{"serviceId": "passthrough", ...}` |
 
-Only devices listed with `accessPlatform` `IOT` use this route; everything else keeps the clouds above. The Tapo token is only ever sent to `https` hosts on `tplinknbu.com` or `tplinkcloud.com`. Diagnostics show whether the IoT server was found, under `cloud`.
+The IoT cloud checks passthrough commands against a per-model list and rejects the rest with `MODEL_SCHEMA_CHECK_FAILED`, which is why plugs are read and switched through the device shadow, as the Tapo app does. A device the IoT cloud lists as offline shows as unavailable instead of with its last reported state.
+
+Only devices listed with `accessPlatform` `IOT` use this route; everything else keeps the clouds above. The Tapo token is only ever sent to `https` hosts on `tplinknbu.com` or `tplinkcloud.com`. Diagnostics show whether the IoT server was found and the field names (never values) of its answers, under `cloud`.
 
 The cloud endpoints present certificates from TP-Link's private CA, which is bundled with the integration.
 
-Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project. The IoT-cloud route follows public research and client code in [piekstra/tplink-cloud-cli](https://github.com/piekstra/tplink-cloud-cli), [DafOwen/EnergyIOT](https://github.com/DafOwen/EnergyIOT), [stoyanov-x/homebridge-tapo-stoyanov](https://github.com/stoyanov-x/homebridge-tapo-stoyanov) and [ndroo/cameras](https://github.com/ndroo/cameras).
+Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project. The IoT-cloud route follows public research and client code in [piekstra/tplink-cloud-cli](https://github.com/piekstra/tplink-cloud-cli), [DafOwen/EnergyIOT](https://github.com/DafOwen/EnergyIOT), [ryancwalsh/baby_app](https://github.com/ryancwalsh/baby_app), [yude/tplink-tapo-power-grafana-cloud](https://github.com/yude/tplink-tapo-power-grafana-cloud), [stoyanov-x/homebridge-tapo-stoyanov](https://github.com/stoyanov-x/homebridge-tapo-stoyanov), [ndroo/cameras](https://github.com/ndroo/cameras) and [noriellecruz/ontapo](https://github.com/noriellecruz/ontapo).
 
 ## Recommendations alongside this integration
 
