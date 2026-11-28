@@ -657,7 +657,11 @@ async def test_refused_energy_sources_are_not_asked_again() -> None:
     assert bridge.tapo.async_nbu_passthrough.await_count == 2
 
 
-async def test_energy_timeout_is_a_retry_later_with_the_reason() -> None:
+async def test_energy_timeout_is_a_retry_later_with_the_reason(monkeypatch) -> None:
+    from custom_components.tapo_cloud import api
+
+    now = [1000.0]
+    monkeypatch.setattr(api.time, "monotonic", lambda: now[0])
     bridge = _bridge()
     bridge.tapo.async_nbu_usage = AsyncMock(
         side_effect=TPLinkDeviceOfflineError("did not answer (HTTP 408)")
@@ -671,9 +675,17 @@ async def test_energy_timeout_is_a_retry_later_with_the_reason() -> None:
         "energy"
     ]
 
-    # The usage endpoint is asked again next time; the refused ones are not.
+    # Not asked again for 10 minutes: no 10-second wait on every poll.
     bridge.tapo.async_nbu_usage.side_effect = None
     bridge.tapo.async_nbu_usage.return_value = {"today_energy": 1}
+    now[0] += 5 * 60
+    with pytest.raises(TPLinkCloudError, match="asking again in 5 minutes"):
+        await bridge.async_device_request(P410M, {"method": "get_energy_usage"})
+    bridge.tapo.async_nbu_usage.assert_awaited_once()
+
+    # Then the usage endpoint is asked again; the refused ones are not.
+    now[0] += 5 * 60 + 1
     response = await bridge.async_device_request(P410M, {"method": "get_energy_usage"})
     assert smart_result(response) == {"today_energy": 1}
     assert "energy" not in bridge.diagnostics()["iot_cloud_errors"]
+    assert bridge.tapo.async_nbu_passthrough.await_count == 2

@@ -128,6 +128,7 @@ Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-
 - Tapo power strips (P300, P304) are exposed as one switch; per-outlet control is not supported yet.
 - Hubs, sensors, cameras, and vacuums are presence-only (connectivity sensor, no control).
 - The IoT-cloud route is built from other people's published research, not yet confirmed on every device; if a device on it stays unavailable, the debug log and diagnostics show what the IoT cloud answered.
+- Energy readings over the IoT cloud come from its usage endpoint, which can time out reaching the device (HTTP 408, `exceed max timeout milliseconds : 10000`). It is then asked again every 10 minutes, and energy sensors appear once it answers. The P410M (firmware 1.4.5) has so far only timed out; its switch, online status and Wi-Fi signal work.
 - TP-Link could change the cloud API at any time; this is an unofficial client.
 
 ## Credits & license

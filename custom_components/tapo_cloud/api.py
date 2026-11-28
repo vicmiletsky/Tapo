@@ -212,6 +212,9 @@ _NBU_ENERGY_MODES = (
     NBU_ENERGY_PASSTHROUGH,
     NBU_ENERGY_PASSTHROUGH_WRAPPED,
 )
+# After the usage endpoint timed out (it waits 10 s for the device), ask
+# it again only after this many seconds rather than on every poll.
+NBU_USAGE_RETRY_AFTER = 600
 
 # Device types served by the Tapo cloud rather than the Kasa cloud. The
 # Kasa cloud lists these too, but reports them offline (status 0) because
@@ -1132,6 +1135,8 @@ class TPLinkCloudBridge:
         # IoT cloud refused for good.
         self._nbu_energy_mode: dict[str, str] = {}
         self._nbu_energy_refused: dict[str, set[str]] = {}
+        # time.monotonic() before which the usage endpoint is not asked.
+        self._nbu_usage_retry_at: dict[str, float] = {}
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -1455,6 +1460,14 @@ class TPLinkCloudBridge:
         for mode in _ordered(_NBU_ENERGY_MODES, self._nbu_energy_mode.get(device_id)):
             if mode in refused:
                 continue
+            if mode == NBU_ENERGY_USAGE:
+                wait = self._nbu_usage_retry_at.get(device_id, 0.0) - time.monotonic()
+                if wait > 0:
+                    failures.append(
+                        f"{mode}: timed out earlier, asking again in "
+                        f"{max(1, math.ceil(wait / 60))} minutes"
+                    )
+                    continue
             try:
                 if mode == NBU_ENERGY_USAGE:
                     usage = await self.tapo.async_nbu_usage(nbu_url, device_id)
@@ -1478,6 +1491,13 @@ class TPLinkCloudBridge:
                 refused.add(mode)
                 failures.append(f"{mode}: {err}")
                 continue
+            except TPLinkDeviceOfflineError as err:
+                if mode == NBU_ENERGY_USAGE:
+                    self._nbu_usage_retry_at[device_id] = (
+                        time.monotonic() + NBU_USAGE_RETRY_AFTER
+                    )
+                failures.append(f"{mode}: {err}")
+                continue
             except TPLinkCloudError as err:
                 failures.append(f"{mode}: {err}")
                 continue
@@ -1485,6 +1505,7 @@ class TPLinkCloudBridge:
                 _LOGGER.debug("IoT cloud energy reading answered through %s", mode)
                 self._nbu_energy_mode[device_id] = mode
             self._nbu_errors.pop("energy", None)
+            self._nbu_usage_retry_at.pop(device_id, None)
             return response
         message = "; ".join(failures) or "every source was refused earlier"
         self._nbu_errors["energy"] = message

@@ -68,6 +68,9 @@
       },
       "month_energy": {
         "name": "This month's energy"
+      },
+      "signal_strength": {
+        "name": "Signal strength"
       }
     }
   }
