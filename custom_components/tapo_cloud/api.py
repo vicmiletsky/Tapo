@@ -107,6 +107,8 @@ NBU_PATH_THINGS = "/v1/things"
 NBU_PATH_SHADOWS = "/v1/things/shadows"
 NBU_PATH_THING_SHADOW = "/v1/things/{thing}/shadows"
 NBU_PATH_USAGE = "/v1/things/{thing}/usage"
+# The thing model: every property and service a device model supports.
+NBU_PATH_THING_MODEL = "/v1/things/models/{model}"
 NBU_PASSTHROUGH_SERVICE = "passthrough"
 # A shadow write whose version is stale answers this code and the current
 # version (data.curVersion).
@@ -212,9 +214,26 @@ _NBU_ENERGY_MODES = (
     NBU_ENERGY_PASSTHROUGH,
     NBU_ENERGY_PASSTHROUGH_WRAPPED,
 )
-# After the usage endpoint timed out (it waits 10 s for the device), ask
-# it again only after this many seconds rather than on every poll.
+# After an energy source timed out (the IoT cloud waits 10 s for the
+# device), ask it again only after this many seconds, not on every poll.
 NBU_USAGE_RETRY_AFTER = 600
+# Device-list key holding the device's thing-model id, from the IoT cloud.
+NBU_MODEL_KEY = "iot_cloud_model_id"
+# Energy modes that call one of the model's own services.
+NBU_ENERGY_SERVICE_PREFIX = "service:"
+# Only services that read are ever called on their own: a name must start
+# with one of these, so e.g. clearEnergyData or set* never are.
+_NBU_READ_SERVICE_PREFIXES = ("get", "query", "read")
+_NBU_ENERGY_SERVICE_WORDS = ("energy", "power", "usage", "electric")
+_NBU_MAX_ENERGY_SERVICES = 4
+# get_energy_usage / get_emeter_data fields that make an answer a reading.
+_NBU_ENERGY_FIELDS = (
+    "current_power",
+    "today_energy",
+    "month_energy",
+    "power_mw",
+    "energy_wh",
+)
 
 # Device types served by the Tapo cloud rather than the Kasa cloud. The
 # Kasa cloud lists these too, but reports them offline (status 0) because
@@ -981,6 +1000,29 @@ class TPLinkCloud:
             )
         raise TPLinkCloudError("IoT cloud kept answering with a newer shadow version")
 
+    async def async_nbu_thing_model(self, nbu_url: str, model_id: str) -> dict[str, Any]:
+        """A thing model: the properties and services of a device model."""
+        path = NBU_PATH_THING_MODEL.format(model=quote(str(model_id), safe=""))
+        return await self._nbu_request("GET", nbu_url, path)
+
+    async def async_nbu_service(
+        self,
+        nbu_url: str,
+        device_id: str,
+        service_id: str,
+        input_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call one of the device model's own services and wait for it."""
+        path = NBU_PATH_SERVICES_SYNC.format(thing=quote(device_id, safe=""))
+        envelope = await self._nbu_request(
+            "POST",
+            nbu_url,
+            path,
+            {"serviceId": service_id, "inputParams": input_params or {}},
+        )
+        output = envelope.get("outputParams")
+        return output if isinstance(output, dict) else envelope
+
     async def async_nbu_usage(self, nbu_url: str, device_id: str) -> dict[str, Any]:
         """Energy usage, read from the device: get_energy_usage's fields."""
         path = NBU_PATH_USAGE.format(thing=quote(device_id, safe=""))
@@ -1135,8 +1177,13 @@ class TPLinkCloudBridge:
         # IoT cloud refused for good.
         self._nbu_energy_mode: dict[str, str] = {}
         self._nbu_energy_refused: dict[str, set[str]] = {}
-        # time.monotonic() before which the usage endpoint is not asked.
-        self._nbu_usage_retry_at: dict[str, float] = {}
+        # time.monotonic() before which an energy source is not asked, per
+        # (device, source).
+        self._nbu_retry_at: dict[tuple[str, str], float] = {}
+        # Thing-model summaries by model id (names only), and model ids
+        # that could not be read this session.
+        self._nbu_models: dict[str, dict[str, Any]] = {}
+        self._nbu_model_failed: set[str] = set()
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
@@ -1300,16 +1347,25 @@ class TPLinkCloudBridge:
         if listed:
             self._nbu_fields["thing"] = sorted(listed[0])
         statuses: dict[str, bool] = {}
+        models: dict[str, str] = {}
         for thing in listed:
             name = thing.get("thingName") or thing.get("deviceId")
+            if not isinstance(name, str):
+                continue
             online = _nbu_thing_online(thing)
-            if isinstance(name, str) and online is not None:
+            if online is not None:
                 statuses[name] = online
+            model_id = thing.get("thingModelId")
+            if isinstance(model_id, (str, int)) and not isinstance(model_id, bool):
+                models[name] = str(model_id)
         for device in nbu_devices:
             online = statuses.get(device.get("deviceId"))
             if online is not None:
                 device[NBU_ONLINE_KEY] = online
                 device["status"] = _STATUS_ONLINE if online else 0
+            model_id = models.get(device.get("deviceId"))
+            if model_id:
+                device[NBU_MODEL_KEY] = model_id
 
     def _routes(self, device: dict[str, Any]) -> list[str]:
         """Clouds to try for a device, best first."""
@@ -1428,7 +1484,7 @@ class TPLinkCloudBridge:
             return {"error_code": 0, "result": info}
 
         if method == "get_energy_usage":
-            return await self._async_nbu_energy(nbu_url, device_id, request_data)
+            return await self._async_nbu_energy(nbu_url, device, request_data)
 
         if method == "set_device_info" and isinstance(params, dict) and set(params) == {
             "device_on"
@@ -1447,32 +1503,56 @@ class TPLinkCloudBridge:
             return {"error_code": SMART_ERR_UNKNOWN_METHOD, "msg": str(err)}
 
     async def _async_nbu_energy(
-        self, nbu_url: str, device_id: str, request_data: dict[str, Any]
+        self, nbu_url: str, device: dict[str, Any], request_data: dict[str, Any]
     ) -> dict[str, Any]:
         """get_energy_usage over the IoT cloud, from whichever source answers.
 
-        The usage endpoint comes first; the passthrough (as is, then in a
-        multipleRequest) is tried when it fails. A source the IoT cloud
-        refuses for the model is not asked again.
+        The usage endpoint comes first; then the energy-reading services the
+        device's thing model lists, then the passthrough (as is, then in a
+        multipleRequest). A source the IoT cloud refuses for the model, or
+        that answers without readings, is not asked again; one that timed
+        out is asked again after NBU_USAGE_RETRY_AFTER.
         """
+        device_id = device["deviceId"]
+        model = await self._async_nbu_model(nbu_url, device)
+        modes = (
+            NBU_ENERGY_USAGE,
+            *(
+                NBU_ENERGY_SERVICE_PREFIX + service
+                for service in nbu_energy_services(model or {})
+            ),
+            NBU_ENERGY_PASSTHROUGH,
+            NBU_ENERGY_PASSTHROUGH_WRAPPED,
+        )
         refused = self._nbu_energy_refused.setdefault(device_id, set())
         failures: list[str] = []
-        for mode in _ordered(_NBU_ENERGY_MODES, self._nbu_energy_mode.get(device_id)):
+        for mode in _ordered(modes, self._nbu_energy_mode.get(device_id)):
             if mode in refused:
                 continue
-            if mode == NBU_ENERGY_USAGE:
-                wait = self._nbu_usage_retry_at.get(device_id, 0.0) - time.monotonic()
-                if wait > 0:
-                    failures.append(
-                        f"{mode}: timed out earlier, asking again in "
-                        f"{max(1, math.ceil(wait / 60))} minutes"
-                    )
-                    continue
+            wait = self._nbu_retry_at.get((device_id, mode), 0.0) - time.monotonic()
+            if wait > 0:
+                failures.append(
+                    f"{mode}: timed out earlier, asking again in "
+                    f"{max(1, math.ceil(wait / 60))} minutes"
+                )
+                continue
             try:
                 if mode == NBU_ENERGY_USAGE:
                     usage = await self.tapo.async_nbu_usage(nbu_url, device_id)
-                    self._nbu_fields["usage"] = sorted(usage)
+                    self._nbu_fields["usage"] = _field_names(usage)
                     response: dict[str, Any] | None = {"error_code": 0, "result": usage}
+                elif mode.startswith(NBU_ENERGY_SERVICE_PREFIX):
+                    service = mode.removeprefix(NBU_ENERGY_SERVICE_PREFIX)
+                    output = await self.tapo.async_nbu_service(
+                        nbu_url, device_id, service
+                    )
+                    self._nbu_fields[mode] = _field_names(output)
+                    usage = _energy_readings(output)
+                    if usage is None:
+                        raise TPLinkCommandNotAllowedError(
+                            "answered without energy readings"
+                        )
+                    response = {"error_code": 0, "result": usage}
                 else:
                     response = await self.tapo.async_nbu_passthrough(
                         nbu_url,
@@ -1492,10 +1572,9 @@ class TPLinkCloudBridge:
                 failures.append(f"{mode}: {err}")
                 continue
             except TPLinkDeviceOfflineError as err:
-                if mode == NBU_ENERGY_USAGE:
-                    self._nbu_usage_retry_at[device_id] = (
-                        time.monotonic() + NBU_USAGE_RETRY_AFTER
-                    )
+                self._nbu_retry_at[(device_id, mode)] = (
+                    time.monotonic() + NBU_USAGE_RETRY_AFTER
+                )
                 failures.append(f"{mode}: {err}")
                 continue
             except TPLinkCloudError as err:
@@ -1505,15 +1584,41 @@ class TPLinkCloudBridge:
                 _LOGGER.debug("IoT cloud energy reading answered through %s", mode)
                 self._nbu_energy_mode[device_id] = mode
             self._nbu_errors.pop("energy", None)
-            self._nbu_usage_retry_at.pop(device_id, None)
+            self._nbu_retry_at.pop((device_id, mode), None)
             return response
         message = "; ".join(failures) or "every source was refused earlier"
         self._nbu_errors["energy"] = message
         _LOGGER.debug("IoT cloud energy reading failed: %s", message)
-        if all(mode in refused for mode in _NBU_ENERGY_MODES):
+        if all(mode in refused for mode in modes):
             # Nothing left to ask: a device-level "unknown method".
             return {"error_code": SMART_ERR_UNKNOWN_METHOD, "msg": message}
         raise TPLinkCloudError(f"IoT cloud energy reading failed: {message}")
+
+    async def _async_nbu_model(
+        self, nbu_url: str, device: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Summary of the device's thing model, read once per session."""
+        model_id = device.get(NBU_MODEL_KEY)
+        if not model_id or model_id in self._nbu_model_failed:
+            return None
+        if model_id not in self._nbu_models:
+            try:
+                model = await self.tapo.async_nbu_thing_model(nbu_url, model_id)
+            except TPLinkTokenExpiredError:
+                raise
+            except TPLinkCloudError as err:
+                self._nbu_model_failed.add(model_id)
+                self._nbu_errors["model"] = str(err)
+                _LOGGER.debug("IoT cloud thing model could not be read: %s", err)
+                return None
+            summary = nbu_model_summary(model)
+            self._nbu_models[model_id] = summary
+            _LOGGER.debug(
+                "IoT cloud thing model of a %s lists services %s",
+                device.get("deviceModel") or "device",
+                sorted(summary["services"]),
+            )
+        return self._nbu_models[model_id]
 
     async def _async_nbu_url(self, device: dict[str, Any]) -> str:
         """The IoT-cloud server: the account's, else the device region's."""
@@ -1555,8 +1660,125 @@ class TPLinkCloudBridge:
             "iot_cloud_fields": dict(self._nbu_fields),
             "iot_cloud_errors": dict(self._nbu_errors),
             "iot_cloud_energy_sources": sorted(set(self._nbu_energy_mode.values())),
+            "iot_cloud_models": {
+                model_id: summary for model_id, summary in self._nbu_models.items()
+            },
             "device_routes": sorted(self._device_routes.values()),
         }
+
+
+def _field_names(value: Any, prefix: str = "", depth: int = 0) -> list[str]:
+    """Field names (never values) of an answer, nested ones dotted."""
+    if not isinstance(value, dict):
+        return []
+    names: list[str] = []
+    for key in sorted(value, key=str):
+        name = f"{prefix}{key}"
+        names.append(name)
+        if depth < 2:
+            names.extend(_field_names(value[key], f"{name}.", depth + 1))
+    return names
+
+
+def _energy_readings(value: Any, depth: int = 0) -> dict[str, Any] | None:
+    """The part of an answer holding get_energy_usage-style readings."""
+    if not isinstance(value, dict):
+        return None
+    if any(key in value for key in _NBU_ENERGY_FIELDS):
+        readings = dict(value)
+        if "current_power" not in readings and "power_mw" in readings:
+            readings["current_power"] = readings["power_mw"]
+        return readings
+    if depth < 2:
+        for nested in value.values():
+            found = _energy_readings(nested, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _model_entry_name(entry: Any) -> str | None:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        for key in ("identifier", "serviceId", "id", "name", "key"):
+            value = entry.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def _model_entries(entries: Any) -> list[tuple[str, Any]]:
+    """(name, spec) pairs of a model list or mapping."""
+    if isinstance(entries, dict):
+        return [(str(name), spec) for name, spec in entries.items()]
+    if isinstance(entries, list):
+        return [
+            (name, entry)
+            for entry in entries
+            if (name := _model_entry_name(entry)) is not None
+        ]
+    return []
+
+
+def _find_model_part(model: Any, key: str, depth: int = 0) -> Any:
+    if not isinstance(model, dict):
+        return None
+    if key in model:
+        return model[key]
+    if depth < 3:
+        for value in model.values():
+            found = _find_model_part(value, key, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def _model_param_names(spec: Any, keys: tuple[str, ...]) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    for key in keys:
+        if key in spec:
+            return [name for name, _ in _model_entries(spec[key])]
+    return []
+
+
+def nbu_model_summary(model: dict[str, Any]) -> dict[str, Any]:
+    """Names (never values) of a thing model's properties and services."""
+    services = {
+        name: {
+            "input": _model_param_names(
+                spec, ("inputParams", "inputData", "input", "inputs", "params")
+            ),
+            "output": _model_param_names(
+                spec, ("outputParams", "outputData", "output", "outputs")
+            ),
+        }
+        for name, spec in _model_entries(_find_model_part(model, "services"))
+    }
+    return {
+        "fields": sorted(model),
+        "properties": sorted(
+            name for name, _ in _model_entries(_find_model_part(model, "properties"))
+        ),
+        "services": services,
+        "events": sorted(
+            name for name, _ in _model_entries(_find_model_part(model, "events"))
+        ),
+    }
+
+
+def nbu_energy_services(summary: dict[str, Any]) -> list[str]:
+    """Read-only services of a thing model that look like energy readings."""
+    candidates = []
+    for name in summary.get("services") or {}:
+        lowered = name.lower()
+        if not lowered.startswith(_NBU_READ_SERVICE_PREFIXES):
+            continue
+        if any(word in lowered for word in _NBU_ENERGY_SERVICE_WORDS):
+            candidates.append(name)
+    candidates.sort(key=lambda name: ("energy" not in name.lower(), name))
+    return candidates[:_NBU_MAX_ENERGY_SERVICES]
 
 
 def _nbu_thing_online(thing: dict[str, Any]) -> bool | None:

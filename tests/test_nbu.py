@@ -689,3 +689,148 @@ async def test_energy_timeout_is_a_retry_later_with_the_reason(monkeypatch) -> N
     assert smart_result(response) == {"today_energy": 1}
     assert "energy" not in bridge.diagnostics()["iot_cloud_errors"]
     assert bridge.tapo.async_nbu_passthrough.await_count == 2
+
+
+# ---- thing model and its services ------------------------------------------------
+
+from custom_components.tapo_cloud.api import (
+    NBU_MODEL_KEY,
+    nbu_energy_services,
+    nbu_model_summary,
+)
+from custom_components.tapo_cloud.smart import smart_energy_to_emeter
+
+MODEL = {
+    "thingModelId": "m-1",
+    "properties": [{"identifier": "on"}, {"identifier": "overcurrent_status"}],
+    "services": [
+        {"identifier": "clearEnergyData", "inputData": []},
+        {"identifier": "getEnergyUsage", "outputData": [{"identifier": "current_power"}]},
+        {"identifier": "getAutoOffRemainTime"},
+        {"identifier": "setPowerProtection"},
+        {"identifier": "reverseStatus"},
+    ],
+    "events": [],
+}
+
+
+def test_model_summary_lists_names_only() -> None:
+    summary = nbu_model_summary(MODEL)
+    assert summary["properties"] == ["on", "overcurrent_status"]
+    assert summary["services"]["getEnergyUsage"] == {"input": [], "output": ["current_power"]}
+    assert summary["fields"] == ["events", "properties", "services", "thingModelId"]
+
+
+def test_model_summary_reads_nested_and_mapping_shapes() -> None:
+    model = {"data": {"model": {"services": {"getPowerData": {"inputParams": {"a": 1}}}}}}
+    summary = nbu_model_summary(model)
+    assert summary["services"] == {"getPowerData": {"input": ["a"], "output": []}}
+    assert summary["properties"] == []
+
+
+def test_only_read_style_energy_services_are_chosen() -> None:
+    services = nbu_energy_services(nbu_model_summary(MODEL))
+    assert services == ["getEnergyUsage"]
+    many = {"services": {f"get{n}Power": {} for n in "ABCDEF"} | {"queryEnergyData": {}}}
+    chosen = nbu_energy_services(many)
+    assert chosen[0] == "queryEnergyData" and len(chosen) == 4
+    assert not [s for s in chosen if s.lower().startswith(("clear", "set", "reset"))]
+
+
+def test_usage_answer_may_carry_emeter_fields() -> None:
+    readings = smart_energy_to_emeter({"current_power": 2000, "energy_wh": 59_321})
+    assert readings == {"power": 2.0, "total": 59.321}
+
+
+async def test_thing_list_records_the_model_id() -> None:
+    bridge = _listing_bridge([{"thingName": "plug-1", "status": 1, "thingModelId": 42}])
+    (device,) = await bridge.async_get_devices()
+    assert device[NBU_MODEL_KEY] == "42"
+
+
+def _model_bridge() -> TPLinkCloudBridge:
+    bridge = _bridge()
+    bridge.tapo.async_nbu_thing_model = AsyncMock(return_value=MODEL)
+    bridge.tapo.async_nbu_usage = AsyncMock(
+        side_effect=TPLinkDeviceOfflineError("did not answer (HTTP 408)")
+    )
+    bridge.tapo.async_nbu_passthrough = AsyncMock(
+        side_effect=TPLinkCommandNotAllowedError("schema")
+    )
+    return bridge
+
+
+async def test_energy_comes_from_the_models_energy_service() -> None:
+    bridge = _model_bridge()
+    bridge.tapo.async_nbu_service = AsyncMock(
+        return_value={"energy_usage": {"current_power": 2_100_000, "today_energy": 12_400}}
+    )
+    device = {**P410M, NBU_MODEL_KEY: "m-1"}
+
+    response = await bridge.async_device_request(device, {"method": "get_energy_usage"})
+
+    assert smart_result(response) == {"current_power": 2_100_000, "today_energy": 12_400}
+    called = [call.args[2] for call in bridge.tapo.async_nbu_service.await_args_list]
+    assert called == ["getEnergyUsage"]
+    bridge.tapo.async_nbu_thing_model.assert_awaited_once_with(NBU_URL, "m-1")
+    diagnostics = bridge.diagnostics()
+    assert diagnostics["iot_cloud_energy_sources"] == ["service:getEnergyUsage"]
+    assert "getEnergyUsage" in diagnostics["iot_cloud_models"]["m-1"]["services"]
+    assert diagnostics["iot_cloud_fields"]["service:getEnergyUsage"] == [
+        "energy_usage",
+        "energy_usage.current_power",
+        "energy_usage.today_energy",
+    ]
+
+    # Remembered: the service comes first next time, the model is not re-read.
+    bridge.tapo.async_nbu_usage.reset_mock()
+    await bridge.async_device_request(device, {"method": "get_energy_usage"})
+    bridge.tapo.async_nbu_usage.assert_not_called()
+    bridge.tapo.async_nbu_thing_model.assert_awaited_once()
+
+
+async def test_service_without_readings_is_not_asked_again() -> None:
+    bridge = _model_bridge()
+    bridge.tapo.async_nbu_service = AsyncMock(return_value={"remain_time": 0})
+    device = {**P410M, NBU_MODEL_KEY: "m-1"}
+
+    # The usage endpoint only timed out, so this stays a retry-later.
+    for _ in range(2):
+        with pytest.raises(TPLinkCloudError, match="without energy readings|timed out"):
+            await bridge.async_device_request(device, {"method": "get_energy_usage"})
+    bridge.tapo.async_nbu_service.assert_awaited_once()
+    assert bridge.diagnostics()["iot_cloud_fields"]["service:getEnergyUsage"] == [
+        "remain_time"
+    ]
+
+
+async def test_unreadable_model_is_recorded_and_not_asked_again() -> None:
+    bridge = _model_bridge()
+    bridge.tapo.async_nbu_thing_model = AsyncMock(side_effect=TPLinkCloudError("HTTP 500"))
+    bridge.tapo.async_nbu_service = AsyncMock()
+    device = {**P410M, NBU_MODEL_KEY: "m-1"}
+
+    for _ in range(2):
+        with pytest.raises(TPLinkCloudError):
+            await bridge.async_device_request(device, {"method": "get_energy_usage"})
+    bridge.tapo.async_nbu_thing_model.assert_awaited_once()
+    bridge.tapo.async_nbu_service.assert_not_called()
+    assert bridge.diagnostics()["iot_cloud_errors"]["model"] == "HTTP 500"
+
+
+async def test_model_and_service_requests() -> None:
+    session = _answers(200, {"outputParams": {"current_power": 5}})
+    tapo = _tapo(session)
+    assert await tapo.async_nbu_service(NBU_URL, "plug-1", "getEnergyUsage") == {
+        "current_power": 5
+    }
+    call = session.calls[0]
+    assert (call["method"], call["url"]) == (
+        "POST",
+        f"{NBU_URL}/v1/things/plug-1/services-sync",
+    )
+    assert json.loads(call["data"]) == {"serviceId": "getEnergyUsage", "inputParams": {}}
+
+    session = _answers(200, MODEL)
+    assert await _tapo(session).async_nbu_thing_model(NBU_URL, "m-1") == MODEL
+    assert session.calls[0]["url"] == f"{NBU_URL}/v1/things/models/m-1"

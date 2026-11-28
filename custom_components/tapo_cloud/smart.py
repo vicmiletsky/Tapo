@@ -144,6 +144,9 @@ def smart_energy_to_emeter(
     ):
         if _number(values.get(source)):
             normalized[key] = values[source] / 1000
+        elif values is data and _number(usage.get(source)):
+            # Readings that came with the usage answer (IoT-cloud services).
+            normalized[key] = usage[source] / 1000
     return normalized
 
 
