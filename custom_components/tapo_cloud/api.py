@@ -56,7 +56,9 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import ssl
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -108,6 +110,9 @@ ERR_WRONG_CREDENTIALS = -20601
 ERR_ACCOUNT_LOCKED = -20675
 # Outside of login, the Tapo app treats -20675 as an invalid token.
 ERR_TOKEN_INVALID = -20675
+# Too many failed sign-ins: password logins are refused for
+# result.lockedMinutes. The Tapo app shows "locked for N minutes".
+ERR_LOGIN_LOCKED = -20661
 ERR_METHOD_NOT_FOUND = -20103
 ERR_PARAMETER_NOT_FOUND = -20104
 ERR_DEVICE_OFFLINE = -20571
@@ -186,6 +191,9 @@ _CA_CHAIN = Path(__file__).parent / "certs" / "tplink-ca-chain.pem"
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
+# How long to hold off password logins after a lock that did not say.
+DEFAULT_LOCKED_MINUTES = 30
+
 
 class TPLinkCloudError(Exception):
     """Base error for cloud API failures."""
@@ -215,6 +223,14 @@ class TPLinkMFARequiredError(TPLinkCloudError):
 
 class TPLinkTokenExpiredError(TPLinkCloudError):
     """Auth or refresh token has expired."""
+
+
+class TPLinkAccountLockedError(TPLinkCloudError):
+    """TP-Link refuses password logins for a while after failed attempts."""
+
+    def __init__(self, message: str, locked_minutes: int | None = None) -> None:
+        super().__init__(message, error_code=ERR_LOGIN_LOCKED)
+        self.locked_minutes = locked_minutes
 
 
 class TPLinkUnsupportedRequestError(TPLinkCloudError):
@@ -270,11 +286,37 @@ def is_trusted_nbu_url(url: Any) -> bool:
     )
 
 
+def _locked_minutes(result: Any) -> int | None:
+    """result.lockedMinutes of a locked-account answer, if it has one."""
+    if not isinstance(result, dict):
+        return None
+    value = result.get("lockedMinutes")
+    if isinstance(value, bool):
+        return None
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return None
+    return minutes if minutes > 0 else None
+
+
+def _account_locked_error(result: Any) -> TPLinkAccountLockedError:
+    minutes = _locked_minutes(result)
+    wait = f"for {minutes} minutes" if minutes else "for a while"
+    return TPLinkAccountLockedError(
+        f"TP-Link locked the account {wait} after too many failed sign-ins "
+        f"({ERR_LOGIN_LOCKED})",
+        locked_minutes=minutes,
+    )
+
+
 def _raise_for_error(envelope: dict[str, Any], action: str) -> None:
     """Raise the matching error for a non-zero cloud error_code."""
     error_code = envelope.get("error_code")
     if error_code == 0:
         return
+    if error_code == ERR_LOGIN_LOCKED:
+        raise _account_locked_error(envelope.get("result"))
     message = f"{action} failed: {envelope.get('msg') or 'error'} ({error_code})"
     if error_code in _TOKEN_ERRORS:
         raise TPLinkTokenExpiredError(message, error_code=error_code)
@@ -543,6 +585,8 @@ class TPLinkCloud:
             if code_seen in _UNSUPPORTED_REQUEST_ERRORS:
                 failures.append(f"{message} ({code_seen})")
                 continue
+            if code_seen == ERR_LOGIN_LOCKED:
+                raise _account_locked_error(result)
             if code_seen:
                 raise TPLinkAuthError(f"{message} ({code_seen})", error_code=code_seen)
             raise TPLinkCloudError(
@@ -573,6 +617,8 @@ class TPLinkCloud:
             # "Parameter doesn't exist" (Tapo #1).
             inner_code = _inner_error_code(result)
             message = result.get("errorMsg") or envelope.get("msg")
+            if inner_code == ERR_LOGIN_LOCKED:
+                raise _account_locked_error(result)
             if inner_code in (ERR_WRONG_CREDENTIALS, ERR_ACCOUNT_LOCKED):
                 raise TPLinkAuthError(
                     f"{message or 'Authentication failed'} ({inner_code})",
@@ -596,6 +642,8 @@ class TPLinkCloud:
                 f"{self.cloud_type} cloud login returned no token "
                 f"(fields {sorted(result)})"
             )
+        if error_code == ERR_LOGIN_LOCKED:
+            raise _account_locked_error(result)
         if error_code == ERR_MFA_REQUIRED:
             self.mfa_process_id = result.get("mfaProcessId") or result.get(
                 "MFAProcessId"
@@ -943,12 +991,18 @@ class TPLinkCloudBridge:
         # The IoT-cloud server is looked up once per session.
         self._nbu_lookup_done = False
         self._nbu_lookup_error: str | None = None
+        # time.monotonic() until which TP-Link refuses password logins.
+        self._locked_until: float | None = None
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
 
     async def _async_ensure_login(self, cloud: TPLinkCloud) -> None:
-        """Make sure a cloud has a usable token (refresh first, then password)."""
+        """Make sure a cloud has a usable token (refresh first, then password).
+
+        While TP-Link has the account locked, no password login is sent:
+        every refused attempt can extend the lock.
+        """
         if cloud.token:
             return
         if cloud.refresh_token:
@@ -960,7 +1014,28 @@ class TPLinkCloudBridge:
                     "%s refresh token expired, falling back to password login",
                     cloud.cloud_type,
                 )
-        await cloud.async_login(self.username, self._password)
+        self._raise_if_locked()
+        try:
+            await cloud.async_login(self.username, self._password)
+        except TPLinkAccountLockedError as err:
+            # Both clouds sign in to the same TP-Link account.
+            minutes = err.locked_minutes or DEFAULT_LOCKED_MINUTES
+            self._locked_until = time.monotonic() + minutes * 60
+            raise
+
+    def _raise_if_locked(self) -> None:
+        if self._locked_until is None:
+            return
+        remaining = self._locked_until - time.monotonic()
+        if remaining <= 0:
+            self._locked_until = None
+            return
+        minutes = max(1, math.ceil(remaining / 60))
+        raise TPLinkAccountLockedError(
+            "TP-Link has the account locked after too many failed sign-ins; "
+            f"not signing in again for {minutes} more minutes ({ERR_LOGIN_LOCKED})",
+            locked_minutes=minutes,
+        )
 
     async def _async_call(self, cloud: TPLinkCloud, coro_factory):
         """Run a cloud call, transparently re-authenticating once on expiry."""
@@ -1017,7 +1092,7 @@ class TPLinkCloudBridge:
             kasa_devices = await self._async_call(
                 self.kasa, lambda: self.kasa.async_get_device_list()
             )
-        except (TPLinkAuthError, TPLinkMFARequiredError):
+        except (TPLinkAuthError, TPLinkMFARequiredError, TPLinkAccountLockedError):
             raise
         except TPLinkCloudError as err:
             _LOGGER.warning("Kasa cloud device list failed: %s", err)
@@ -1028,6 +1103,10 @@ class TPLinkCloudBridge:
             # The account does use the Tapo cloud, which wants a code:
             # surface it (re-authentication) instead of hiding Tapo devices.
             raise
+        except TPLinkAccountLockedError:
+            if not kasa_devices:
+                raise
+            _LOGGER.debug("Tapo cloud login refused while the account is locked")
         except TPLinkAuthError:
             # The Tapo cloud rejects accounts that have never used the Tapo
             # app; that must not break Kasa-only setups.

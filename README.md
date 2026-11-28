@@ -69,6 +69,8 @@ Copy `custom_components/tapo_cloud` into your Home Assistant `config/custom_comp
 
 The Tapo cloud may also ask for an emailed code when a new installation signs in. Installations set up before this was handled show **Re-authentication required** under Settings → Devices & Services; re-enter your password and the code TP-Link emails you.
 
+After too many failed sign-ins, TP-Link locks the account's password logins for a while (error -20661). The setup form then says how many minutes TP-Link reported and does not sign in again until they have passed, since each refused attempt can extend the lock. The Tapo app stays signed in meanwhile.
+
 All devices registered to the account are discovered automatically. The polling interval is adjustable under the integration's **Configure** option (15–600 seconds).
 
 ## How it works

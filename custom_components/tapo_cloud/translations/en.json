@@ -20,6 +20,8 @@
     "error": {
       "invalid_auth": "Invalid email or password",
       "invalid_mfa_code": "Invalid verification code",
+      "account_locked": "TP-Link has temporarily locked this account after too many failed sign-ins. Try again in {minutes} minutes; the Tapo app stays signed in meanwhile.",
+      "account_locked_later": "TP-Link has temporarily locked this account after too many failed sign-ins. Wait a while before trying again; the Tapo app stays signed in meanwhile.",
       "cannot_connect": "Could not reach the TP-Link cloud"
     },
     "abort": {

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import time
 import uuid
 from typing import Any
 
@@ -13,6 +15,8 @@ from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import (
+    DEFAULT_LOCKED_MINUTES,
+    TPLinkAccountLockedError,
     TPLinkAuthError,
     TPLinkCloudBridge,
     TPLinkCloudError,
@@ -50,6 +54,7 @@ _OK = "ok"
 _NEEDS_MFA = "mfa"
 _AUTH_FAILED = "auth_failed"
 _UNREACHABLE = "unreachable"
+_LOCKED = "locked"
 
 
 class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -65,12 +70,23 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         self._cloud_states: dict[str, str] = {}
         self._mfa_cloud: str | None = None
         self._reauth_entry: ConfigEntry | None = None
+        # time.monotonic() until which TP-Link refuses password logins, and
+        # the minutes it reported.
+        self._locked_until: float | None = None
+        self._locked_minutes: int | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-        if user_input is not None:
+        if (
+            user_input is not None
+            and user_input[CONF_USERNAME].strip().lower() == self._username.lower()
+            and self._lock_remaining()
+        ):
+            # Every refused attempt can extend the lock: do not sign in again.
+            errors["base"] = self._login_error()
+        elif user_input is not None:
             self._username = user_input[CONF_USERNAME].strip()
             self._password = user_input[CONF_PASSWORD]
 
@@ -96,6 +112,7 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 USER_SCHEMA, {CONF_USERNAME: self._username}
             ),
             errors=errors,
+            description_placeholders=self._error_placeholders(),
         )
 
     async def async_step_mfa(
@@ -113,6 +130,9 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
                 self._cloud_states[self._mfa_cloud] = _OK
                 self._mfa_cloud = None
+            except TPLinkAccountLockedError as err:
+                self._remember_lock(err)
+                errors["base"] = self._login_error()
             except TPLinkAuthError:
                 errors["base"] = "invalid_mfa_code"
             except TPLinkCloudError:
@@ -124,6 +144,7 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_show_form(
                     step_id="user", data_schema=USER_SCHEMA,
                     errors={"base": self._login_error()},
+                    description_placeholders=self._error_placeholders(),
                 )
 
         return self.async_show_form(
@@ -133,6 +154,7 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders={
                 "cloud": "Tapo" if self._mfa_cloud == "tapo" else "Kasa",
                 "username": self._username,
+                **self._error_placeholders(),
             },
         )
 
@@ -180,6 +202,15 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._cloud_states[cloud_type] = _NEEDS_MFA
                 self._mfa_cloud = cloud_type
                 return await self.async_step_mfa()
+            except TPLinkAccountLockedError as err:
+                # Both clouds sign in to the same account: trying the other
+                # one would only add another refused attempt.
+                _LOGGER.warning("%s cloud login refused: %s", cloud_type, err)
+                self._remember_lock(err)
+                for other, state in self._cloud_states.items():
+                    if state == _PENDING or other == cloud_type:
+                        self._cloud_states[other] = _LOCKED
+                break
             except TPLinkAuthError:
                 self._cloud_states[cloud_type] = _AUTH_FAILED
             except TPLinkCloudError as err:
@@ -191,10 +222,35 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         return self._finish()
 
     def _login_error(self) -> str:
+        if self._lock_remaining():
+            return "account_locked" if self._locked_minutes else "account_locked_later"
         states = set(self._cloud_states.values())
         if _AUTH_FAILED in states:
             return "invalid_auth"
         return "cannot_connect"
+
+    def _remember_lock(self, err: TPLinkAccountLockedError) -> None:
+        minutes = err.locked_minutes
+        self._locked_until = time.monotonic() + (
+            (minutes or DEFAULT_LOCKED_MINUTES) * 60
+        )
+        self._locked_minutes = minutes
+
+    def _lock_remaining(self) -> bool:
+        """Whether TP-Link still has the account locked; updates the minutes."""
+        if self._locked_until is None:
+            return False
+        remaining = self._locked_until - time.monotonic()
+        if remaining <= 0:
+            self._locked_until = None
+            self._locked_minutes = None
+            return False
+        if self._locked_minutes:
+            self._locked_minutes = max(1, math.ceil(remaining / 60))
+        return True
+
+    def _error_placeholders(self) -> dict[str, str]:
+        return {"minutes": str(self._locked_minutes or "")}
 
     def _finish(self) -> ConfigFlowResult:
         assert self._bridge is not None
